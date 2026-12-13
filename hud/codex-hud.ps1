@@ -13,7 +13,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 # 1. 单实例互斥锁
 $createdNew = $false
-$script:Mutex = New-Object System.Threading.Mutex($true, 'Global\CodexAutoRouterHudOverlayV72', [ref]$createdNew)
+$script:Mutex = New-Object System.Threading.Mutex($true, 'Global\CodexAutoRouterHudOverlayV81', [ref]$createdNew)
 if (-not $createdNew) {
     exit 0
 }
@@ -497,12 +497,14 @@ function Get-CodexActiveConversationTitle([IntPtr]$codexHwnd, $codexRect, [doubl
     return ''
 }
 
-function Invoke-ThreadSyncAsync([string]$uiTitle = '') {
+function Invoke-ThreadSyncAsync([string]$uiTitle = '', [bool]$isNewChat = $false) {
     if (-not (Test-Path $threadSyncScript)) { return }
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = 'python.exe'
-        if ($uiTitle) {
+        if ($isNewChat) {
+            $psi.Arguments = "`"$threadSyncScript`" --new-chat"
+        } elseif ($uiTitle) {
             $safeTitle = $uiTitle.Replace('"', '\"')
             $psi.Arguments = "`"$threadSyncScript`" --title `"$safeTitle`""
         } else {
@@ -732,20 +734,19 @@ $timer.Add_Tick({
     if (($nowSync - $script:LastSyncTick) -gt 900) {
         $script:LastSyncTick = $nowSync
         $curHwnd = Find-CodexMainWindow ((New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle)
-        $uiTitle = ''
         if ($curHwnd -ne [IntPtr]::Zero -and -not [HudNative4]::IsIconic($curHwnd)) {
             $curRect = Get-VisibleWindowRectPx $curHwnd
             $curDpi = [HudNative4]::GetDpiForWindow($curHwnd)
             if ($curDpi -le 0) { $curDpi = 96 }
             $uiTitle = Get-CodexActiveConversationTitle $curHwnd $curRect ($curDpi / 96.0)
-        }
-        if ($uiTitle -and $uiTitle -ne $script:LastUiTitle) {
-            $script:LastUiTitle = $uiTitle
-            Invoke-ThreadSyncAsync $uiTitle
-        } elseif ($uiTitle) {
-            Invoke-ThreadSyncAsync $uiTitle
-        } else {
-            Invoke-ThreadSyncAsync ''
+            if ($uiTitle) {
+                $script:LastUiTitle = $uiTitle
+                Invoke-ThreadSyncAsync $uiTitle $false
+            } else {
+                # 顶部标题栏无历史会话标题按钮 → 当前为空白新对话，上下文归零为 0%
+                $script:LastUiTitle = '__NEW_CHAT__'
+                Invoke-ThreadSyncAsync '' $true
+            }
         }
     }
 

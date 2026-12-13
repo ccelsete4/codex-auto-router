@@ -287,6 +287,7 @@ def main() -> int:
     codex_home = get_codex_home()
     forced_thread = None
     ui_title = None
+    is_new_chat = False
 
     args = sys.argv[1:]
     i = 0
@@ -297,8 +298,70 @@ def main() -> int:
         elif args[i] == "--title" and i + 1 < len(args):
             ui_title = args[i + 1].strip()
             i += 2
+        elif args[i] == "--new-chat":
+            is_new_chat = True
+            i += 1
         else:
             i += 1
+
+    out_dir = os.path.join(codex_home, "auto-router")
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, "active-thread-state.json")
+    tmp_path = out_path + ".tmp"
+
+    if is_new_chat:
+        # 新建空白对话（尚未发送消息）：上下文归零，避免残留上一个旧对话的占用百分比
+        windows = load_context_windows(codex_home)
+        default_model = "gpt-6.3-astra"
+        default_effort = "medium"
+        cfg_toml = os.path.join(codex_home, "config.toml")
+        if os.path.exists(cfg_toml):
+            try:
+                txt = open(cfg_toml, "r", encoding="utf-8", errors="ignore").read()
+                head = txt.split("\n[")[0]
+                for ln in head.splitlines():
+                    s = ln.strip()
+                    if s.startswith("model") and "=" in s and not s.startswith("model_"):
+                        default_model = s.split("=", 1)[1].strip().strip('"').strip("'")
+                    elif s.startswith("model_reasoning_effort") and "=" in s:
+                        default_effort = s.split("=", 1)[1].strip().strip('"').strip("'")
+            except Exception:
+                pass
+        ctx_window = windows.get(default_model, 272000)
+        state = {
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "source": "new_chat",
+            "running_count": 0,
+            "thread_id": "",
+            "thread_title": "新对话（尚未开始）",
+            "ui_title_matched": "",
+            "model": default_model,
+            "reasoning_effort": default_effort,
+            "tier": "new-chat",
+            "reason": "当前会话: 新对话（尚未发送消息）",
+            "telemetry": {
+                "duration_s": 0.0,
+                "tokens_per_sec": 0.0,
+                "input_tokens": 0,
+                "cached_input_tokens": 0,
+                "cache_hit_percent": 0,
+                "output_tokens": 0,
+                "reasoning_output_tokens": 0,
+                "context_window": ctx_window,
+                "context_percent": 0.0,
+                "breakdown": {
+                    "assistant": 0,
+                    "tools": 0,
+                    "user": 0,
+                    "system": 0,
+                    "reasoning": 0,
+                },
+            },
+        }
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, out_path)
+        return 0
 
     thread = find_thread(codex_home, thread_id=forced_thread, ui_title=ui_title)
     if not thread:
@@ -322,10 +385,6 @@ def main() -> int:
         "telemetry": telemetry,
     }
 
-    out_dir = os.path.join(codex_home, "auto-router")
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, "active-thread-state.json")
-    tmp_path = out_path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
     os.replace(tmp_path, out_path)
