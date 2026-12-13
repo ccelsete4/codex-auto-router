@@ -1,0 +1,29 @@
+{
+  "name": "codex-auto-router",
+  "version": "0.7.3",
+  "description": "让 Codex 根据任务复杂度与对话上下文自主判断并路由到最合适的模型与推理强度。",
+  "author": {
+    "name": "ccelsete4",
+    "url": "https://github.com/ccelsete4"
+  },
+  "homepage": "https://github.com/ccelsete4/codex-auto-router",
+  "repository": "https://github.com/ccelsete4/codex-auto-router",
+  "license": "MIT",
+  "keywords": ["router", "model-routing", "auto-route", "reasoning-effort"],
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./mcp.json",
+  "interface": {
+    "displayName": "Codex Auto Router",
+    "shortDescription": "按任务自动判断并路由模型",
+    "longDescription": "复用本机 Codex OAuth 订阅，由主模型结合任务与上下文自主判断是否派发到 fast / balanced / deep / review 档位或指定模型与推理强度。",
+    "developerName": "ccelsete4",
+    "category": "Productivity",
+    "capabilities": ["Instructions", "Lifecycle hooks", "MCP tools"],
+    "defaultPrompt": [
+      "查看当前自动路由档位和可用模型。",
+      "按当前任务自动选择合适的模型来执行。",
+      "把 deep 档位改成 gpt-6.3-astra medium。"
+    ]
+  }
+}

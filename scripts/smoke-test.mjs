@@ -1,0 +1,224 @@
+#!/usr/bin/env node
+// 端到端自测脚本：
+// 1. 验证 UserPromptSubmit Hook 正常注入与 CODEX_AUTO_ROUTER_DEPTH=1 防递归静默。
+// 2. 验证 MCP Server stdio 握手（initialize / tools/list / list_route_profiles）。
+// 3. 验证防递归拦截逻辑。
+// 4. 可选（传 --live）：执行一次真实的轻量路由派发（tier: "fast"），验证 OAuth 复用与回传。
+
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn, spawnSync } from 'node:child_process';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pluginRoot = path.resolve(__dirname, '..');
+const hookScript = path.join(pluginRoot, 'hooks', 'prompt-router-hint.mjs');
+const serverScript = path.join(pluginRoot, 'server', 'index.mjs');
+const runLive = process.argv.includes('--live');
+
+function testHook() {
+  console.log('1) 测试 UserPromptSubmit Hook 正常提示与防递归...');
+  const normal = spawnSync(process.execPath, [hookScript], {
+    input: JSON.stringify({ prompt: '帮我分析一下这个架构方案' }),
+    encoding: 'utf8',
+    env: { ...process.env, CODEX_AUTO_ROUTER_DEPTH: '0' },
+  });
+  assert.equal(normal.status, 0, `Hook 正常执行失败: ${normal.stderr}`);
+  const normalOut = JSON.parse(normal.stdout);
+  assert.equal(normalOut.hookSpecificOutput?.hookEventName, 'UserPromptSubmit');
+  assert.ok(
+    normalOut.hookSpecificOutput?.additionalContext?.includes('gpt-6.3-astra(默认effort=medium'),
+    `Hook 上下文未包含预期动态模型偏好: ${normal.stdout}`
+  );
+  console.log('   ✔ 正常模式动态主力模型 Hook 注入通过:', normalOut.hookSpecificOutput.additionalContext.slice(0, 110) + '...');
+
+  const refreshCmd = spawnSync(process.execPath, [hookScript], {
+    input: JSON.stringify({ prompt: '/route refresh' }),
+    encoding: 'utf8',
+    env: { ...process.env, CODEX_AUTO_ROUTER_DEPTH: '0' },
+  });
+  assert.equal(refreshCmd.status, 0);
+  const refreshOut = JSON.parse(refreshCmd.stdout);
+  assert.ok(refreshOut.hookSpecificOutput?.additionalContext?.includes('refresh_models'));
+  console.log('   ✔ /route refresh 快捷指令 Hook 通过');
+
+  const nested = spawnSync(process.execPath, [hookScript], {
+    input: JSON.stringify({ prompt: '子进程测试' }),
+    encoding: 'utf8',
+    env: { ...process.env, CODEX_AUTO_ROUTER_DEPTH: '1' },
+  });
+  assert.equal(nested.status, 0, `Hook 防递归执行失败: ${nested.stderr}`);
+  const nestedOut = JSON.parse(nested.stdout);
+  assert.deepEqual(nestedOut, {}, `防递归模式应返回空对象，实际: ${nested.stdout}`);
+  console.log('   ✔ 防递归模式（DEPTH=1）静默通过');
+}
+
+function callMcpSession(requests, extraEnv = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [serverScript], {
+      cwd: pluginRoot,
+      env: { ...process.env, CODEX_AUTO_ROUTER_NO_HUD: '1', ...extraEnv },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    const responses = new Map();
+    const expectedIds = requests.filter((r) => r.id !== undefined).map((r) => r.id);
+
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`MCP 测试超时。stderr=${stderrBuf}`));
+    }, 120000);
+
+    child.stderr.on('data', (d) => {
+      stderrBuf += d.toString('utf8');
+    });
+
+    child.stdout.on('data', (d) => {
+      stdoutBuf += d.toString('utf8');
+      const lines = stdoutBuf.split('\n');
+      stdoutBuf = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined) {
+          responses.set(msg.id, msg);
+        }
+      }
+      if (expectedIds.every((id) => responses.has(id))) {
+        clearTimeout(timer);
+        child.stdin.end();
+        child.kill();
+        resolve({ responses, stderrBuf });
+      }
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    for (const req of requests) {
+      child.stdin.write(JSON.stringify(req) + '\n');
+    }
+  });
+}
+
+async function testMcpProtocol() {
+  console.log('2) 测试 MCP Server 握手与工具列表 / 模型目录解析...');
+  const { responses } = await callMcpSession([
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'smoke-test', version: '0.1.0' } },
+    },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_route_profiles', arguments: {} } },
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'refresh_models', arguments: { force: false } } },
+    { jsonrpc: '2.0', id: 5, method: 'resources/list', params: {} },
+  ]);
+
+  const initRes = responses.get(1);
+  assert.equal(initRes.result?.serverInfo?.name, 'codex-auto-router');
+
+  const tools = responses.get(2).result?.tools || [];
+  const toolNames = tools.map((t) => t.name);
+  assert.deepEqual(toolNames, [
+    'refresh_models',
+    'list_route_profiles',
+    'route_dispatch',
+    'configure_router',
+    'get_route_stats',
+  ]);
+  assert.equal(tools.find((t) => t.name === 'route_dispatch')?._meta, undefined);
+  console.log('   ✔ MCP 握手与 5 个工具注册通过（对话流无弹窗卡片）:', toolNames.join(', '));
+
+  const profilePayload = JSON.parse(responses.get(3).result.content[0].text);
+  assert.equal(profilePayload.auto_select, true);
+  assert.equal(profilePayload.model_effort_overrides['gpt-6.3-astra'], 'medium');
+  assert.ok(Array.isArray(profilePayload.active_models) && profilePayload.active_models.length > 0);
+  console.log(
+    `   ✔ 动态模型目录解析通过（主力模型数=${profilePayload.active_models.length}，总模型数=${profilePayload.all_available_models.length}）`
+  );
+
+  const refreshPayload = JSON.parse(responses.get(4).result.content[0].text);
+  assert.ok(Array.isArray(refreshPayload.active_models) && refreshPayload.active_models.length > 0);
+  console.log(`   ✔ refresh_models 工具校验通过（fetched_at=${refreshPayload.fetched_at}）`);
+
+  const resources = responses.get(5).result?.resources || [];
+  assert.deepEqual(resources, []);
+  console.log('   ✔ 对话流内联卡片已关闭，遥测统一由顶部 HUD 展示');
+}
+
+async function testMcpRecursionGuard() {
+  console.log('3) 测试 MCP route_dispatch 防递归拦截...');
+  const { responses } = await callMcpSession(
+    [
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'route_dispatch',
+          arguments: { task: '你好', reason: '递归拦截测试', tier: 'fast' },
+        },
+      },
+    ],
+    { CODEX_AUTO_ROUTER_DEPTH: '1' }
+  );
+
+  const res = responses.get(1).result;
+  assert.equal(res.isError, true);
+  const body = JSON.parse(res.content[0].text);
+  assert.equal(body.ok, false);
+  assert.ok(body.error.includes('防'));
+  console.log('   ✔ 防递归拦截生效:', body.error);
+}
+
+async function testLiveDispatch() {
+  console.log('4) 执行真实轻量路由派发测试（tier=fast -> gpt-6-luna / low）...');
+  const { responses } = await callMcpSession([
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'route_dispatch',
+        arguments: {
+          tier: 'fast',
+          reason: '端到端自测：极简算术题走轻量快速档位',
+          task: '请只回复数字：17 + 25 = ? 不要输出任何多余文字。',
+          sandbox: 'read-only',
+          timeout_sec: 90,
+        },
+      },
+    },
+  ]);
+
+  const res = responses.get(1).result;
+  const body = JSON.parse(res.content[0].text);
+  assert.equal(body.ok, true, `真实派发失败: ${JSON.stringify(body, null, 2)}`);
+  assert.ok(body.telemetry && body.telemetry.input_tokens > 0, `未采集到真实 Token 遥测: ${JSON.stringify(body.telemetry)}`);
+  assert.ok(typeof body.status_line === 'string' && body.status_line.includes('t/s'), `未生成状态条: ${body.status_line}`);
+  console.log(`   ✔ 真实派发成功！${body.status_line} 输出="${body.output}"`);
+}
+
+async function main() {
+  testHook();
+  await testMcpProtocol();
+  await testMcpRecursionGuard();
+  if (runLive) {
+    await testLiveDispatch();
+  } else {
+    console.log('提示：传入 --live 可额外执行一次真实的 codex exec 轻量路由派发测试。');
+  }
+  console.log('\n全部自测通过！');
+}
+
+main().catch((err) => {
+  console.error('\n自测失败:', err);
+  process.exit(1);
+});

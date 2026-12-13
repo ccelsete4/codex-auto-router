@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"const p=require('path'),{spawnSync}=require('child_process');const root=process.env.PLUGIN_ROOT||process.env.CODEX_PLUGIN_ROOT||process.env.CLAUDE_PLUGIN_ROOT||process.cwd();const script=p.join(root,'hooks','prompt-router-hint.mjs');const r=spawnSync(process.execPath,[script],{stdio:'inherit',env:process.env});process.exit(r.status??0);\"",
+            "timeout": 10,
+            "statusMessage": "Checking auto-router profile..."
+          }
+        ]
+      }
+    ]
+  }
+}
