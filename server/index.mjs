@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { loadModelCatalog, refreshModelCatalog } from './catalog.mjs';
+import { detectRuntimeCapabilities, loadModelCatalog, refreshModelCatalog } from './catalog.mjs';
 import {
   getRouterConfigPath,
   loadRouterConfig,
@@ -20,7 +20,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 const SERVER_INFO = {
   name: 'codex-auto-router',
-  version: '0.7.3',
+  version: '0.8.0',
 };
 
 /**
@@ -129,6 +129,11 @@ const TOOLS = [
           type: 'number',
           description: '可选。超时秒数（10~900，默认 180）。',
         },
+        backend: {
+          type: 'string',
+          enum: ['auto', 'codex-cli', 'api'],
+          description: '可选。单次指定执行引擎：auto（默认自动检测）/ codex-cli（OAuth 订阅与沙箱）/ api（纯 HTTP API 直连，零 CLI 依赖）。',
+        },
         refresh_before_dispatch: {
           type: 'boolean',
           description: '可选。若为 true 且模型缓存已过期，派发前自动刷新一次模型列表。',
@@ -148,6 +153,20 @@ const TOOLS = [
         enabled: { type: 'boolean', description: '是否开启自动路由提示。' },
         auto_select: { type: 'boolean', description: '是否优先由 Codex 根据实时模型列表动态选型。' },
         hud_enabled: { type: 'boolean', description: '是否自动显示 Codex 顶部贴合常驻 HUD 状态栏。' },
+        backend: {
+          type: 'string',
+          enum: ['auto', 'codex-cli', 'api'],
+          description: '默认执行引擎：auto（自动兼容订阅与 API）/ codex-cli / api。',
+        },
+        api: {
+          type: 'object',
+          description: 'HTTP API 直连配置（无 CLI 或使用 API Key / 第三方 Provider 时生效）。',
+          properties: {
+            base_url: { type: 'string', description: 'OpenAI 兼容 API Base URL（如 https://api.openai.com/v1 或 http://127.0.0.1:11434/v1）。' },
+            api_key_env: { type: 'string', description: '存放 API Key 的环境变量名（默认 OPENAI_API_KEY）。' },
+            wire_api: { type: 'string', enum: ['auto', 'responses', 'chat'], description: '接口协议：auto（自动回退）/ responses / chat。' },
+          },
+        },
         cache_max_age_hours: { type: 'number', description: '模型缓存过期小时数（0.5~168，默认 12）。' },
         default_sandbox: { type: 'string', enum: ['read-only', 'workspace-write'] },
         default_timeout_sec: { type: 'number', description: '默认派发超时秒数（15~900）。' },
@@ -241,10 +260,12 @@ async function handleToolCall(name, args = {}) {
     }
 
     const recent = readRouteHistory(5).reverse();
+    const runtimeCaps = detectRuntimeCapabilities(config, catalog);
 
     return wrapJsonToolResult(
       {
         ...running,
+        runtime_capabilities: runtimeCaps,
         config_path: getRouterConfigPath(),
         router_enabled: config.enabled,
         auto_select: config.auto_select,
@@ -287,6 +308,10 @@ async function handleToolCall(name, args = {}) {
       ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
       ...(typeof args.auto_select === 'boolean' ? { auto_select: args.auto_select } : {}),
       ...(typeof args.hud_enabled === 'boolean' ? { hud_enabled: args.hud_enabled } : {}),
+      ...(args.backend ? { backend: args.backend } : {}),
+      ...(args.api && typeof args.api === 'object'
+        ? { api: { ...(current.api || {}), ...args.api } }
+        : {}),
       ...(Number.isFinite(args.cache_max_age_hours)
         ? { cache_max_age_hours: args.cache_max_age_hours }
         : {}),

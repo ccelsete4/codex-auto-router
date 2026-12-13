@@ -60,7 +60,7 @@ export function detectWindowsSystemProxy() {
 }
 
 /**
- * 解析 ~/.codex/config.toml 中的默认模型、默认推理强度与原生 codex.exe 路径
+ * 解析 ~/.codex/config.toml 中的默认模型、默认推理强度、原生 codex.exe 路径与自定义 model_provider 配置
  */
 export function readCodexUserDefaults() {
   const configPath = path.join(getCodexHome(), 'config.toml');
@@ -68,6 +68,10 @@ export function readCodexUserDefaults() {
     default_model: null,
     default_reasoning_effort: null,
     codex_cli_path: null,
+    model_provider: null,
+    provider_base_url: null,
+    provider_env_key: null,
+    provider_wire_api: null,
   };
   if (!fs.existsSync(configPath)) return result;
 
@@ -82,9 +86,33 @@ export function readCodexUserDefaults() {
     const effortMatch = topBlock.match(/^\s*model_reasoning_effort\s*=\s*["']([^"']+)["']/m);
     if (effortMatch) result.default_reasoning_effort = effortMatch[1].trim();
 
+    const providerMatch = topBlock.match(/^\s*model_provider\s*=\s*["']([^"']+)["']/m);
+    if (providerMatch) result.model_provider = providerMatch[1].trim();
+
     const cliMatch = content.match(/CODEX_CLI_PATH\s*=\s*['"]([^'"]+)['"]/);
     if (cliMatch && fs.existsSync(cliMatch[1])) {
       result.codex_cli_path = cliMatch[1];
+    }
+
+    // 若配置了自定义 model_provider，提取 [model_providers.<name>] 的 base_url / env_key / wire_api
+    if (result.model_provider) {
+      const escaped = result.model_provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const secRe = new RegExp(`^\\s*\\[model_providers\\.(?:"${escaped}"|'${escaped}'|${escaped})\\]\\s*$`, 'm');
+      const secMatch = content.match(secRe);
+      if (secMatch && secMatch.index !== undefined) {
+        const afterSec = content.slice(secMatch.index + secMatch[0].length);
+        const nextSecIdx = afterSec.search(/^\s*\[/m);
+        const secBlock = nextSecIdx === -1 ? afterSec : afterSec.slice(0, nextSecIdx);
+
+        const baseUrlM = secBlock.match(/^\s*base_url\s*=\s*["']([^"']+)["']/m);
+        if (baseUrlM) result.provider_base_url = baseUrlM[1].trim();
+
+        const envKeyM = secBlock.match(/^\s*env_key\s*=\s*["']([^"']+)["']/m);
+        if (envKeyM) result.provider_env_key = envKeyM[1].trim();
+
+        const wireM = secBlock.match(/^\s*wire_api\s*=\s*["']([^"']+)["']/m);
+        if (wireM) result.provider_wire_api = wireM[1].trim();
+      }
     }
   } catch {
     // 忽略解析异常，走默认值
@@ -93,27 +121,210 @@ export function readCodexUserDefaults() {
 }
 
 /**
- * 定位本机可执行的 codex 命令（Windows 下优先使用原生 codex.exe）
+ * 自动扫描 Codex Desktop App 内置的 codex 二进制（无需用户单独安装全局 npm codex CLI）
+ */
+function findCodexDesktopBinary() {
+  const candidates = [];
+  const home = os.homedir();
+  const codexHome = getCodexHome();
+
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    // 1. %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe
+    const binRoot = path.join(localAppData, 'OpenAI', 'Codex', 'bin');
+    if (fs.existsSync(binRoot)) {
+      try {
+        for (const entry of fs.readdirSync(binRoot, { withFileTypes: true })) {
+          if (entry.isDirectory()) {
+            const p = path.join(binRoot, entry.name, 'codex.exe');
+            if (fs.existsSync(p)) candidates.push(p);
+          }
+        }
+      } catch {}
+    }
+    // 2. ~/.codex/plugins/.plugin-appserver/codex.exe
+    const appServerExe = path.join(codexHome, 'plugins', '.plugin-appserver', 'codex.exe');
+    if (fs.existsSync(appServerExe)) candidates.push(appServerExe);
+  } else if (process.platform === 'darwin') {
+    const macPaths = [
+      '/Applications/Codex.app/Contents/Resources/codex',
+      path.join(home, 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex'),
+      path.join(codexHome, 'plugins', '.plugin-appserver', 'codex'),
+    ];
+    for (const p of macPaths) {
+      if (fs.existsSync(p)) candidates.push(p);
+    }
+  } else {
+    const linuxPaths = [
+      path.join(codexHome, 'plugins', '.plugin-appserver', 'codex'),
+      path.join(home, '.local', 'bin', 'codex'),
+    ];
+    for (const p of linuxPaths) {
+      if (fs.existsSync(p)) candidates.push(p);
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  // 按修改时间降序优先选最新版本
+  candidates.sort((a, b) => {
+    try {
+      return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs;
+    } catch {
+      return 0;
+    }
+  });
+  return candidates[0];
+}
+
+/**
+ * 检查命令是否在 PATH 中存在
+ */
+function findCommandInPath(cmdName) {
+  try {
+    const checker = process.platform === 'win32' ? 'where.exe' : 'which';
+    const res = spawnSync(checker, [cmdName], { encoding: 'utf8', windowsHide: true, timeout: 2500 });
+    if (res.status === 0 && res.stdout) {
+      const first = res.stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+      if (first && fs.existsSync(first)) return first;
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * 定位本机可执行的 codex 命令（支持：环境变量 / config.toml / Desktop 内置二进制 / 全局 PATH；无 CLI 时返回 null）
  */
 export function resolveCodexExecutable(catalog) {
+  if (process.env.CODEX_AUTO_ROUTER_DISABLE_CLI === '1') {
+    return null;
+  }
   if (process.env.CODEX_CLI_PATH && fs.existsSync(process.env.CODEX_CLI_PATH)) {
-    return { command: process.env.CODEX_CLI_PATH, useShell: false };
+    return { command: process.env.CODEX_CLI_PATH, useShell: false, source: 'env:CODEX_CLI_PATH' };
   }
   if (catalog?.codex_cli_path && fs.existsSync(catalog.codex_cli_path)) {
-    return { command: catalog.codex_cli_path, useShell: false };
+    return { command: catalog.codex_cli_path, useShell: false, source: 'config.toml:CODEX_CLI_PATH' };
   }
   const defaults = readCodexUserDefaults();
   if (defaults.codex_cli_path && fs.existsSync(defaults.codex_cli_path)) {
-    return { command: defaults.codex_cli_path, useShell: false };
+    return { command: defaults.codex_cli_path, useShell: false, source: 'config.toml:CODEX_CLI_PATH' };
   }
+
+  const desktopBin = findCodexDesktopBinary();
+  if (desktopBin) {
+    return { command: desktopBin, useShell: false, source: 'codex-desktop-embedded' };
+  }
+
   if (process.platform === 'win32') {
     const npmCmd = path.join(os.homedir(), 'AppData', 'Roaming', 'npm', 'codex.cmd');
     if (fs.existsSync(npmCmd)) {
-      return { command: npmCmd, useShell: true };
+      return { command: npmCmd, useShell: true, source: 'npm-global:codex.cmd' };
     }
-    return { command: 'codex.cmd', useShell: true };
+    const inPath = findCommandInPath('codex.cmd') || findCommandInPath('codex.exe');
+    if (inPath) {
+      return { command: inPath, useShell: /\.cmd$/i.test(inPath), source: 'PATH' };
+    }
+    return null;
   }
-  return { command: 'codex', useShell: false };
+
+  const inPath = findCommandInPath('codex');
+  if (inPath) {
+    return { command: inPath, useShell: false, source: 'PATH' };
+  }
+  return null;
+}
+
+/**
+ * 解析当前可用的 API 端点与 Key（兼容插件配置 / ~/.codex/config.toml 自定义 model_providers / OPENAI_API_KEY / ~/.codex/auth.json）
+ */
+export function resolveApiCredentials(config) {
+  const defaults = readCodexUserDefaults();
+  const apiCfg = config?.api || {};
+
+  const keyEnvName =
+    (apiCfg.api_key_env && apiCfg.api_key_env.trim()) ||
+    defaults.provider_env_key ||
+    'OPENAI_API_KEY';
+
+  let apiKey = (process.env[keyEnvName] || process.env.OPENAI_API_KEY || '').trim();
+  let keySource = apiKey ? `env:${process.env[keyEnvName] ? keyEnvName : 'OPENAI_API_KEY'}` : null;
+
+  // 若环境变量无 Key，尝试读取 ~/.codex/auth.json 中保存的 OPENAI_API_KEY
+  if (!apiKey) {
+    const authPath = path.join(getCodexHome(), 'auth.json');
+    if (fs.existsSync(authPath)) {
+      try {
+        const auth = JSON.parse(fs.readFileSync(authPath, 'utf8'));
+        if (typeof auth.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY.trim()) {
+          apiKey = auth.OPENAI_API_KEY.trim();
+          keySource = 'codex-auth.json:OPENAI_API_KEY';
+        }
+      } catch {}
+    }
+  }
+
+  const baseUrl = (
+    apiCfg.base_url ||
+    defaults.provider_base_url ||
+    process.env.OPENAI_BASE_URL ||
+    'https://api.openai.com/v1'
+  ).replace(/\/+$/, '');
+
+  const wireApi =
+    apiCfg.wire_api && apiCfg.wire_api !== 'auto'
+      ? apiCfg.wire_api
+      : defaults.provider_wire_api || 'auto';
+
+  const isLocalEndpoint = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(baseUrl);
+
+  return {
+    available: Boolean(apiKey || isLocalEndpoint),
+    api_key: apiKey,
+    key_source: keySource || (isLocalEndpoint ? 'local-no-key' : null),
+    base_url: baseUrl,
+    wire_api: wireApi,
+    provider_name: defaults.model_provider || (apiCfg.base_url ? 'custom-api' : 'openai'),
+  };
+}
+
+/**
+ * 检测本机 OAuth 订阅 / API Key / CLI 与 Desktop 二进制能力，返回统一诊断摘要
+ */
+export function detectRuntimeCapabilities(config, catalog) {
+  const cliExec = resolveCodexExecutable(catalog);
+  const apiCreds = resolveApiCredentials(config);
+
+  const authPath = path.join(getCodexHome(), 'auth.json');
+  let hasOauthSession = false;
+  if (fs.existsSync(authPath)) {
+    try {
+      const auth = JSON.parse(fs.readFileSync(authPath, 'utf8'));
+      hasOauthSession = Boolean(auth.tokens || auth.access_token || auth.auth_mode === 'chatgpt');
+    } catch {}
+  }
+
+  const mode = config?.backend || 'auto';
+  let activeBackend = 'none';
+  if (mode === 'api') {
+    activeBackend = apiCreds.available ? 'api' : cliExec ? 'codex-cli' : 'none';
+  } else if (mode === 'codex-cli') {
+    activeBackend = cliExec ? 'codex-cli' : apiCreds.available ? 'api' : 'none';
+  } else {
+    // auto：优先 Codex CLI / Desktop 内置二进制（完整 OAuth 订阅 + 工具沙箱），无二进制则无缝回退 HTTP API
+    activeBackend = cliExec ? 'codex-cli' : apiCreds.available ? 'api' : 'none';
+  }
+
+  return {
+    configured_backend: mode,
+    active_backend: activeBackend,
+    cli_available: Boolean(cliExec),
+    cli_source: cliExec?.source || null,
+    cli_path: cliExec?.command || null,
+    oauth_detected: hasOauthSession,
+    api_available: apiCreds.available,
+    api_provider: apiCreds.provider_name,
+    api_base_url: apiCreds.base_url,
+    api_key_source: apiCreds.key_source,
+  };
 }
 
 /**
@@ -216,7 +427,15 @@ export async function refreshModelCatalog({ force = false, maxAgeHours = 12, tim
   }
 
   // 触发一次极轻量的只读请求，让 Codex 内核刷新 models_cache.json
-  const { command, useShell } = resolveCodexExecutable(before);
+  const execInfo = resolveCodexExecutable(before);
+  if (!execInfo) {
+    return {
+      refreshed: false,
+      reason: '本机未检测到 codex 可执行文件，已直接使用当前缓存或 API 直连模式（可通过 /v1/models 或自定义模型名调用）。',
+      catalog: before,
+    };
+  }
+  const { command, useShell } = execInfo;
   const probeModel =
     before.active_models.find((m) => /luna|mini|fast/i.test(m.slug))?.slug ||
     before.active_models[before.active_models.length - 1]?.slug ||

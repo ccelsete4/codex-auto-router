@@ -5,11 +5,14 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import {
   buildChildEnv,
+  detectRuntimeCapabilities,
   loadModelCatalog,
   refreshModelCatalog,
+  resolveApiCredentials,
   resolveCodexExecutable,
   resolveModelSelection,
 } from './catalog.mjs';
+import { dispatchViaHttpApi } from './api-client.mjs';
 import { appendRouteHistory, loadRouterConfig, writeLiveState } from './config.mjs';
 
 // 实时追踪当前正在运行中的路由派发任务（支持并发监控）
@@ -90,6 +93,7 @@ export async function dispatchToModel({
   cwd,
   sandbox,
   timeout_sec,
+  backend,
   refresh_before_dispatch = false,
 }) {
   const currentDepth = Number.parseInt(process.env.CODEX_AUTO_ROUTER_DEPTH || '0', 10);
@@ -134,36 +138,21 @@ export async function dispatchToModel({
       : config.default_timeout_sec || 180;
 
   const workingDir = cwd && fs.existsSync(cwd) ? cwd : process.cwd();
-  const outFile = path.join(
-    os.tmpdir(),
-    `codex-auto-router-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.txt`
-  );
+  const effectiveConfig =
+    backend === 'auto' || backend === 'codex-cli' || backend === 'api'
+      ? { ...config, backend }
+      : config;
+  const runtimeCaps = detectRuntimeCapabilities(effectiveConfig, catalog);
+  const chosenBackend = runtimeCaps.active_backend;
 
-  const { command, useShell } = resolveCodexExecutable(catalog);
-  const args = [
-    'exec',
-    '--ignore-user-config',
-    '--ephemeral',
-    '--skip-git-repo-check',
-    '--json',
-    '-m',
-    selection.model,
-    '-c',
-    `model_reasoning_effort="${selection.reasoning_effort}"`,
-    '-c',
-    'approval_policy="never"',
-    '-s',
-    resolvedSandbox,
-    '-C',
-    workingDir,
-    '-o',
-    outFile,
-    '-',
-  ];
-
-  const childEnv = buildChildEnv({
-    CODEX_AUTO_ROUTER_DEPTH: String((Number.isFinite(currentDepth) ? currentDepth : 0) + 1),
-  });
+  if (chosenBackend === 'none') {
+    return {
+      ok: false,
+      ...selection,
+      error:
+        '未检测到可用的 Codex 可执行文件（CLI 或 Desktop 内置二进制），且未配置可用 API Key / 本地端点。请登录 Codex Desktop、安装 codex CLI，或通过 configure_router 配置 api.base_url / OPENAI_API_KEY。',
+    };
+  }
 
   const runId = crypto.randomBytes(4).toString('hex');
   const startedAt = Date.now();
@@ -172,6 +161,7 @@ export async function dispatchToModel({
     model: selection.model,
     reasoning_effort: selection.reasoning_effort,
     tier: selection.tier,
+    backend: chosenBackend,
     startedAt,
     task_preview: task.trim().slice(0, 80),
   });
@@ -184,61 +174,136 @@ export async function dispatchToModel({
     model: selection.model,
     reasoning_effort: selection.reasoning_effort,
     tier: selection.tier,
+    backend_used: chosenBackend,
     reason: typeof reason === 'string' ? reason.trim() : '',
     telemetry: null,
   });
 
-  let execResult;
+  let finalMessage = '';
+  let usage = {};
+  let exitCode = 0;
+  let timedOut = false;
+  let stderrTail = '';
+  let backendDetail = chosenBackend;
+  let apiError = null;
+
   try {
-    execResult = await new Promise((resolve) => {
-      let stdout = '';
-      let stderr = '';
-      let timedOut = false;
+    if (chosenBackend === 'api') {
+      const creds = resolveApiCredentials(effectiveConfig);
+      const apiRes = await dispatchViaHttpApi({
+        task,
+        model: selection.model,
+        reasoning_effort: selection.reasoning_effort,
+        credentials: creds,
+        timeoutSec: resolvedTimeoutSec,
+      });
+      finalMessage = apiRes.output || '';
+      usage = apiRes.usage || {};
+      timedOut = Boolean(apiRes.timed_out);
+      exitCode = apiRes.ok ? 0 : apiRes.status || -1;
+      backendDetail = `api:${apiRes.wire_api_used}`;
+      apiError = apiRes.error || null;
+      stderrTail = apiError || '';
+    } else {
+      const outFile = path.join(
+        os.tmpdir(),
+        `codex-auto-router-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.txt`
+      );
+      const execInfo = resolveCodexExecutable(catalog);
+      backendDetail = `codex-cli:${execInfo.source}`;
+      const args = [
+        'exec',
+        '--ignore-user-config',
+        '--ephemeral',
+        '--skip-git-repo-check',
+        '--json',
+        '-m',
+        selection.model,
+        '-c',
+        `model_reasoning_effort="${selection.reasoning_effort}"`,
+        '-c',
+        'approval_policy="never"',
+        '-s',
+        resolvedSandbox,
+        '-C',
+        workingDir,
+        '-o',
+        outFile,
+        '-',
+      ];
 
-      const child = spawn(command, args, {
-        cwd: workingDir,
-        env: childEnv,
-        shell: useShell,
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
+      const childEnv = buildChildEnv({
+        CODEX_AUTO_ROUTER_DEPTH: String((Number.isFinite(currentDepth) ? currentDepth : 0) + 1),
       });
 
-      const timer = setTimeout(() => {
-        timedOut = true;
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // ignore
-        }
-        setTimeout(() => {
+      const execResult = await new Promise((resolve) => {
+        let stdout = '';
+        let stderr = '';
+        let isTimedOut = false;
+
+        const child = spawn(execInfo.command, args, {
+          cwd: workingDir,
+          env: childEnv,
+          shell: execInfo.useShell,
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+
+        const timer = setTimeout(() => {
+          isTimedOut = true;
           try {
-            child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-        }, 3000);
-      }, resolvedTimeoutSec * 1000);
+            child.kill('SIGTERM');
+          } catch {}
+          setTimeout(() => {
+            try {
+              child.kill('SIGKILL');
+            } catch {}
+          }, 3000);
+        }, resolvedTimeoutSec * 1000);
 
-      child.stdout.on('data', (chunk) => {
-        if (stdout.length < 250000) stdout += chunk.toString('utf8');
-      });
-      child.stderr.on('data', (chunk) => {
-        if (stderr.length < 20000) stderr += chunk.toString('utf8');
+        child.stdout.on('data', (chunk) => {
+          if (stdout.length < 250000) stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', (chunk) => {
+          if (stderr.length < 20000) stderr += chunk.toString('utf8');
+        });
+
+        child.on('error', (err) => {
+          clearTimeout(timer);
+          resolve({ exitCode: -1, timedOut: isTimedOut, stdout, stderr: `${stderr}\n${err.message}` });
+        });
+
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          resolve({ exitCode: code ?? -1, timedOut: isTimedOut, stdout, stderr });
+        });
+
+        child.stdin.write(task, 'utf8');
+        child.stdin.end();
       });
 
-      child.on('error', (err) => {
-        clearTimeout(timer);
-        resolve({ exitCode: -1, timedOut, stdout, stderr: `${stderr}\n${err.message}` });
-      });
+      exitCode = execResult.exitCode;
+      timedOut = execResult.timedOut;
+      stderrTail = execResult.stderr.trim().slice(-1500);
 
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        resolve({ exitCode: code ?? -1, timedOut, stdout, stderr });
-      });
+      if (fs.existsSync(outFile)) {
+        try {
+          finalMessage = fs.readFileSync(outFile, 'utf8').trim();
+        } catch {
+          finalMessage = '';
+        } finally {
+          try {
+            fs.unlinkSync(outFile);
+          } catch {}
+        }
+      }
 
-      child.stdin.write(task, 'utf8');
-      child.stdin.end();
-    });
+      const parsedJsonl = parseCodexJsonl(execResult.stdout);
+      if (!finalMessage && parsedJsonl.finalText) {
+        finalMessage = parsedJsonl.finalText;
+      }
+      usage = parsedJsonl.usage || {};
+    }
   } finally {
     activeRuns.delete(runId);
   }
@@ -246,27 +311,6 @@ export async function dispatchToModel({
   const durationMs = Date.now() - startedAt;
   const durationSec = Math.max(0.1, Math.round((durationMs / 1000) * 10) / 10);
 
-  let finalMessage = '';
-  if (fs.existsSync(outFile)) {
-    try {
-      finalMessage = fs.readFileSync(outFile, 'utf8').trim();
-    } catch {
-      finalMessage = '';
-    } finally {
-      try {
-        fs.unlinkSync(outFile);
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  const parsedJsonl = parseCodexJsonl(execResult.stdout);
-  if (!finalMessage && parsedJsonl.finalText) {
-    finalMessage = parsedJsonl.finalText;
-  }
-
-  const usage = parsedJsonl.usage || {};
   const inputTokens = Number(usage.input_tokens || 0);
   const cachedInputTokens = Number(usage.cached_input_tokens || 0);
   const outputTokens = Number(usage.output_tokens || 0);
@@ -299,7 +343,7 @@ export async function dispatchToModel({
     telemetry,
   });
 
-  const ok = !execResult.timedOut && execResult.exitCode === 0 && finalMessage.length > 0;
+  const ok = !timedOut && exitCode === 0 && finalMessage.length > 0;
 
   const historyEntry = {
     timestamp: new Date().toISOString(),
@@ -307,13 +351,14 @@ export async function dispatchToModel({
     tier: selection.tier,
     model: selection.model,
     reasoning_effort: selection.reasoning_effort,
-    sandbox: resolvedSandbox,
+    backend_used: backendDetail,
+    sandbox: chosenBackend === 'api' ? 'none (http-api)' : resolvedSandbox,
     reason: typeof reason === 'string' ? reason.trim() : '',
     fallback_used: selection.fallback_used,
     duration_ms: durationMs,
     telemetry,
-    exit_code: execResult.exitCode,
-    timed_out: execResult.timedOut,
+    exit_code: exitCode,
+    timed_out: timedOut,
     task_preview: task.trim().slice(0, 120),
   };
   appendRouteHistory(historyEntry);
@@ -327,27 +372,29 @@ export async function dispatchToModel({
     model: selection.model,
     reasoning_effort: selection.reasoning_effort,
     tier: selection.tier,
+    backend_used: backendDetail,
     reason: historyEntry.reason,
     telemetry,
   });
-
-  const stderrTail = execResult.stderr.trim().slice(-1500);
 
   if (!ok) {
     return {
       ok: false,
       ...selection,
-      sandbox: resolvedSandbox,
+      backend_used: backendDetail,
+      sandbox: historyEntry.sandbox,
       reason: historyEntry.reason,
       duration_ms: durationMs,
       running_count: runningSnapshot.running_count,
       telemetry,
       status_line: statusLine,
-      exit_code: execResult.exitCode,
-      timed_out: execResult.timedOut,
-      error: execResult.timedOut
-        ? `路由子任务执行超时（>${resolvedTimeoutSec}s）。`
-        : `路由子任务执行失败（exit_code=${execResult.exitCode}）。`,
+      exit_code: exitCode,
+      timed_out: timedOut,
+      error:
+        apiError ||
+        (timedOut
+          ? `路由子任务执行超时（>${resolvedTimeoutSec}s）。`
+          : `路由子任务执行失败（exit_code=${exitCode}）。`),
       output: finalMessage,
       stderr_tail: stderrTail,
     };
@@ -356,7 +403,8 @@ export async function dispatchToModel({
   return {
     ok: true,
     ...selection,
-    sandbox: resolvedSandbox,
+    backend_used: backendDetail,
+    sandbox: historyEntry.sandbox,
     reason: historyEntry.reason,
     duration_ms: durationMs,
     running_count: runningSnapshot.running_count,

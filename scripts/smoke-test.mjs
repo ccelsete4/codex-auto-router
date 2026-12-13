@@ -6,6 +6,7 @@
 // 4. 可选（传 --live）：执行一次真实的轻量路由派发（tier: "fast"），验证 OAuth 复用与回传。
 
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
@@ -178,8 +179,127 @@ async function testMcpRecursionGuard() {
   console.log('   ✔ 防递归拦截生效:', body.error);
 }
 
+async function testZeroCliHttpApiEngine() {
+  console.log('4) 测试无 CLI 环境下的纯 HTTP API 引擎（/responses 与 /chat/completions 自动回退）...');
+
+  // Mock Server A: 支持 OpenAI /v1/responses
+  const serverA = http.createServer((req, res) => {
+    if (req.url === '/v1/responses' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          output_text: 'MOCK_RESPONSES_OK',
+          usage: {
+            input_tokens: 12000,
+            input_tokens_details: { cached_tokens: 9000 },
+            output_tokens: 120,
+            output_tokens_details: { reasoning_tokens: 30 },
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+
+  // Mock Server B: 不支持 /v1/responses（404），仅支持 /v1/chat/completions（模拟第三方 OpenAI-Compatible Provider）
+  const serverB = http.createServer((req, res) => {
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: 'MOCK_CHAT_FALLBACK_OK' } }],
+          usage: {
+            prompt_tokens: 8000,
+            prompt_tokens_details: { cached_tokens: 4000 },
+            completion_tokens: 80,
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+
+  await new Promise((r) => serverA.listen(0, '127.0.0.1', r));
+  await new Promise((r) => serverB.listen(0, '127.0.0.1', r));
+
+  try {
+    const portA = serverA.address().port;
+    const portB = serverB.address().port;
+
+    // 4a. 禁用 CLI（CODEX_AUTO_ROUTER_DISABLE_CLI=1），验证 /v1/responses 直连
+    const resA = await callMcpSession(
+      [
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'route_dispatch',
+            arguments: {
+              model: 'gpt-6-luna',
+              reasoning_effort: 'low',
+              reason: '零 CLI Responses API 测试',
+              task: 'ping',
+              backend: 'api',
+            },
+          },
+        },
+      ],
+      {
+        CODEX_AUTO_ROUTER_DISABLE_CLI: '1',
+        OPENAI_API_KEY: 'test-mock-key',
+        OPENAI_BASE_URL: `http://127.0.0.1:${portA}/v1`,
+      }
+    );
+    const bodyA = JSON.parse(resA.responses.get(1).result.content[0].text);
+    assert.equal(bodyA.ok, true, `Responses API 测试失败: ${JSON.stringify(bodyA)}`);
+    assert.equal(bodyA.backend_used, 'api:responses');
+    assert.equal(bodyA.output, 'MOCK_RESPONSES_OK');
+    assert.equal(bodyA.telemetry.cache_hit_percent, 75);
+    console.log(`   ✔ 零 CLI /v1/responses 直连通过（backend=${bodyA.backend_used}, cache=${bodyA.telemetry.cache_hit_percent}%）`);
+
+    // 4b. 禁用 CLI，验证 /v1/responses 404 时自动回退 /v1/chat/completions
+    const resB = await callMcpSession(
+      [
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'route_dispatch',
+            arguments: {
+              model: 'gpt-6.2-sol',
+              reasoning_effort: 'medium',
+              reason: '零 CLI Chat Completions 回退测试',
+              task: 'ping',
+            },
+          },
+        },
+      ],
+      {
+        CODEX_AUTO_ROUTER_DISABLE_CLI: '1',
+        OPENAI_API_KEY: 'test-mock-key',
+        OPENAI_BASE_URL: `http://127.0.0.1:${portB}/v1`,
+      }
+    );
+    const bodyB = JSON.parse(resB.responses.get(1).result.content[0].text);
+    assert.equal(bodyB.ok, true, `Chat 回退测试失败: ${JSON.stringify(bodyB)}`);
+    assert.equal(bodyB.backend_used, 'api:chat_completions');
+    assert.equal(bodyB.output, 'MOCK_CHAT_FALLBACK_OK');
+    assert.equal(bodyB.telemetry.cache_hit_percent, 50);
+    console.log(`   ✔ 零 CLI /v1/chat/completions 自动回退通过（backend=${bodyB.backend_used}, cache=${bodyB.telemetry.cache_hit_percent}%）`);
+  } finally {
+    serverA.close();
+    serverB.close();
+  }
+}
+
 async function testLiveDispatch() {
-  console.log('4) 执行真实轻量路由派发测试（tier=fast -> gpt-6-luna / low）...');
+  console.log('5) 执行真实轻量路由派发测试（tier=fast -> gpt-6-luna / low）...');
   const { responses } = await callMcpSession([
     {
       jsonrpc: '2.0',
@@ -210,6 +330,7 @@ async function main() {
   testHook();
   await testMcpProtocol();
   await testMcpRecursionGuard();
+  await testZeroCliHttpApiEngine();
   if (runLive) {
     await testLiveDispatch();
   } else {

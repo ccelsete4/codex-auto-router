@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "codex-auto-router",
-  "version": "0.7.3",
+  "version": "0.8.0",
   "description": "让 Codex 根据任务复杂度与对话上下文自主判断并路由到最合适的模型与推理强度。",
   "author": {
     "name": "ccelsete4",

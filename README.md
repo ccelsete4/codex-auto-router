@@ -1,9 +1,12 @@
 # Codex Auto Router (`codex-auto-router`)
 
-一个适用于 **Codex Desktop App** 与 **Codex CLI** 的自动模型路由与顶部实时遥测监控插件，直接复用本机 **ChatGPT / Codex OAuth 订阅**（无需额外 API Key，零 `npm` 外部依赖）。
+一个适用于 **Codex Desktop App** 与 **Codex CLI** 的自动模型路由与顶部实时遥测监控插件。**无需安装全局 `codex` CLI**，同时兼容 **ChatGPT/Codex OAuth 订阅**、**OpenAI API Key** 及任意 **OpenAI-Compatible 第三方 Provider（OpenRouter / DeepSeek / Ollama / LM Studio 等）**，零 `npm` 外部依赖。
 
 ## 核心特性
 
+- **全形态免 CLI 适配（OAuth 订阅 + API 双引擎）**
+  - **引擎 A（Codex CLI / Desktop 内置二进制）**：自动发现环境变量、`config.toml`、**Codex Desktop App 内置 `codex` 二进制（Windows/macOS）**或全局 PATH，未装 npm 全局 CLI 也能直接复用 OAuth 订阅与完整工具沙箱。
+  - **引擎 B（纯 HTTP API 直连，零 CLI 依赖）**：自动读取 `config.json`、`~/.codex/config.toml` 的 `[model_providers.<name>]` 或 `OPENAI_API_KEY` / `OPENAI_BASE_URL`，优先调用 `/v1/responses` 并在端点不支持时自动回退 `/v1/chat/completions`。
 - **自主模型与推理强度路由（零硬编码）**
   - 实时读取 `~/.codex/models_cache.json` 中当前账号最新主力模型、官方定位与支持的所有 `reasoning_effort`，并提供 `refresh_models` 工具按需自动刷新。
   - 由 Codex 结合当前任务复杂度与上下文自主判断：简单问题直接回答；需要换模型/推理强度时自动调用 `route_dispatch`（默认保留 `gpt-6.3-astra` 使用 `medium` 偏好，以及 `fast / balanced / deep / review` 快捷档位）。
@@ -25,18 +28,40 @@ codex plugin marketplace add ccelsete4/codex-auto-router
 codex plugin add codex-auto-router@codex-auto-router
 ```
 
-### 方式 2：克隆到本地安装
+### 方式 2：克隆到本地通用安装（无 `codex` CLI 也能一键装）
 
-```powershell
+```bash
 git clone https://github.com/ccelsete4/codex-auto-router.git
 cd codex-auto-router
+# 跨平台一键安装（自动识别 Desktop 内置二进制；完全无 CLI 时自动直装配置）
+node ./scripts/install.mjs
+```
+
+Windows 也可直接运行：
+
+```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install-local.ps1
 ```
 
 卸载：
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-local.ps1
+```bash
+node ./scripts/install.mjs --uninstall
+```
+
+## API Key / 第三方 Provider 配置（可选）
+
+使用 ChatGPT/Codex OAuth 订阅时**零配置开箱即用**；如需走 API Key 或第三方兼容端点，只需在对话中让 Codex 调用 `configure_router`，或编辑 `~/.codex/auto-router/config.json`：
+
+```json
+{
+  "backend": "api",
+  "api": {
+    "base_url": "https://api.openai.com/v1",
+    "api_key_env": "OPENAI_API_KEY",
+    "wire_api": "auto"
+  }
+}
 ```
 
 ## 日常使用

@@ -89,9 +89,17 @@ export const DEFAULT_ROUTER_CONFIG = {
   enabled: true,
   auto_select: true,
   hud_enabled: true,
+  // 执行引擎：auto（自动：优先 Codex CLI/Desktop 二进制，无二进制或显式配置 API 时自动直连 HTTP API）| codex-cli | api
+  backend: 'auto',
   cache_max_age_hours: 12,
   default_sandbox: 'read-only',
   default_timeout_sec: 180,
+  // HTTP API 直连配置（适用于无 CLI 或 API Key / 第三方 OpenAI-Compatible 端点）
+  api: {
+    base_url: '',
+    api_key_env: 'OPENAI_API_KEY',
+    wire_api: 'auto', // auto（先尝试 /responses，不支持则回退 /chat/completions）| responses | chat
+  },
   // 针对特定模型的默认推理强度偏好（当动态选型未显式指定 effort 时生效）
   model_effort_overrides: {
     'gpt-6.3-astra': 'medium',
@@ -132,6 +140,18 @@ export function mergeRouterConfig(raw) {
   if (typeof raw.enabled === 'boolean') base.enabled = raw.enabled;
   if (typeof raw.auto_select === 'boolean') base.auto_select = raw.auto_select;
   if (typeof raw.hud_enabled === 'boolean') base.hud_enabled = raw.hud_enabled;
+  if (raw.backend === 'auto' || raw.backend === 'codex-cli' || raw.backend === 'api') {
+    base.backend = raw.backend;
+  }
+  if (raw.api && typeof raw.api === 'object') {
+    if (typeof raw.api.base_url === 'string') base.api.base_url = raw.api.base_url.trim();
+    if (typeof raw.api.api_key_env === 'string' && raw.api.api_key_env.trim()) {
+      base.api.api_key_env = raw.api.api_key_env.trim();
+    }
+    if (raw.api.wire_api === 'auto' || raw.api.wire_api === 'responses' || raw.api.wire_api === 'chat') {
+      base.api.wire_api = raw.api.wire_api;
+    }
+  }
   if (Number.isFinite(raw.cache_max_age_hours) && raw.cache_max_age_hours >= 0.5 && raw.cache_max_age_hours <= 168) {
     base.cache_max_age_hours = Number(raw.cache_max_age_hours);
   }
