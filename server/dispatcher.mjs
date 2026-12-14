@@ -82,7 +82,29 @@ function parseCodexJsonl(rawStdout) {
 }
 
 /**
- * 使用 `codex exec --ignore-user-config --ephemeral --json` 派发任务并采集全量真实遥测
+ * 按目标模型与档位匹配分模型专属规则（by_model 精确匹配优先，by_tier 兜底）
+ */
+export function resolveModelRule({ model, tier, config, applyOverride }) {
+  const enabled = typeof applyOverride === 'boolean' ? applyOverride : config?.model_rules_enabled !== false;
+  if (!enabled) {
+    return { applied: false, source: 'disabled', rule_text: '' };
+  }
+
+  const rules = config?.model_rules || {};
+  const byModel = rules.by_model || {};
+  const byTier = rules.by_tier || {};
+
+  if (model && typeof byModel[model] === 'string' && byModel[model].trim()) {
+    return { applied: true, source: `by_model:${model}`, rule_text: byModel[model].trim() };
+  }
+  if (tier && typeof byTier[tier] === 'string' && byTier[tier].trim()) {
+    return { applied: true, source: `by_tier:${tier}`, rule_text: byTier[tier].trim() };
+  }
+  return { applied: false, source: 'none', rule_text: '' };
+}
+
+/**
+ * 使用双引擎（codex exec / 纯 HTTP API）派发任务并采集全量真实遥测
  */
 export async function dispatchToModel({
   task,
@@ -94,6 +116,7 @@ export async function dispatchToModel({
   sandbox,
   timeout_sec,
   backend,
+  apply_model_rules,
   refresh_before_dispatch = false,
 }) {
   const currentDepth = Number.parseInt(process.env.CODEX_AUTO_ROUTER_DEPTH || '0', 10);
@@ -144,6 +167,15 @@ export async function dispatchToModel({
       : config;
   const runtimeCaps = detectRuntimeCapabilities(effectiveConfig, catalog);
   const chosenBackend = runtimeCaps.active_backend;
+  const modelRule = resolveModelRule({
+    model: selection.model,
+    tier: selection.tier,
+    config: effectiveConfig,
+    applyOverride: apply_model_rules,
+  });
+  const effectiveTask = modelRule.applied
+    ? `<model_rules model="${selection.model}" source="${modelRule.source}">\n${modelRule.rule_text}\n</model_rules>\n\n${task}`
+    : task;
 
   if (chosenBackend === 'none') {
     return {
@@ -191,7 +223,7 @@ export async function dispatchToModel({
     if (chosenBackend === 'api') {
       const creds = resolveApiCredentials(effectiveConfig);
       const apiRes = await dispatchViaHttpApi({
-        task,
+        task: effectiveTask,
         model: selection.model,
         reasoning_effort: selection.reasoning_effort,
         credentials: creds,
@@ -278,7 +310,7 @@ export async function dispatchToModel({
           resolve({ exitCode: code ?? -1, timedOut: isTimedOut, stdout, stderr });
         });
 
-        child.stdin.write(task, 'utf8');
+        child.stdin.write(effectiveTask, 'utf8');
         child.stdin.end();
       });
 
@@ -352,6 +384,8 @@ export async function dispatchToModel({
     model: selection.model,
     reasoning_effort: selection.reasoning_effort,
     backend_used: backendDetail,
+    rule_applied: modelRule.applied,
+    rule_source: modelRule.source,
     sandbox: chosenBackend === 'api' ? 'none (http-api)' : resolvedSandbox,
     reason: typeof reason === 'string' ? reason.trim() : '',
     fallback_used: selection.fallback_used,
@@ -382,6 +416,8 @@ export async function dispatchToModel({
       ok: false,
       ...selection,
       backend_used: backendDetail,
+      rule_applied: modelRule.applied,
+      rule_source: modelRule.source,
       sandbox: historyEntry.sandbox,
       reason: historyEntry.reason,
       duration_ms: durationMs,
@@ -404,6 +440,8 @@ export async function dispatchToModel({
     ok: true,
     ...selection,
     backend_used: backendDetail,
+    rule_applied: modelRule.applied,
+    rule_source: modelRule.source,
     sandbox: historyEntry.sandbox,
     reason: historyEntry.reason,
     duration_ms: durationMs,

@@ -20,7 +20,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 const SERVER_INFO = {
   name: 'codex-auto-router',
-  version: '0.8.1',
+  version: '0.9.0',
 };
 
 /**
@@ -134,6 +134,10 @@ const TOOLS = [
           enum: ['auto', 'codex-cli', 'api'],
           description: '可选。单次指定执行引擎：auto（默认自动检测）/ codex-cli（OAuth 订阅与沙箱）/ api（纯 HTTP API 直连，零 CLI 依赖）。',
         },
+        apply_model_rules: {
+          type: 'boolean',
+          description: '可选。单次覆盖分模型规则开关（true=注入目标模型专属规则；false=原样透传任务不注入规则）。',
+        },
         refresh_before_dispatch: {
           type: 'boolean',
           description: '可选。若为 true 且模型缓存已过期，派发前自动刷新一次模型列表。',
@@ -153,6 +157,7 @@ const TOOLS = [
         enabled: { type: 'boolean', description: '是否开启自动路由提示。' },
         auto_select: { type: 'boolean', description: '是否优先由 Codex 根据实时模型列表动态选型。' },
         hud_enabled: { type: 'boolean', description: '是否自动显示 Codex 顶部贴合常驻 HUD 状态栏。' },
+        model_rules_enabled: { type: 'boolean', description: '是否开启分模型专属规则注入（关闭后原样透传任务，不附加模型规则）。' },
         backend: {
           type: 'string',
           enum: ['auto', 'codex-cli', 'api'],
@@ -174,6 +179,20 @@ const TOOLS = [
           type: 'object',
           description: '为特定模型指定默认推理强度（如 {"gpt-6.3-astra": "medium"}；传 null 可清除某项）。',
           additionalProperties: { type: ['string', 'null'] },
+        },
+        model_rules: {
+          type: 'object',
+          description: '自定义分模型专属规则（by_model 精确匹配模型名优先，by_tier 档位兜底；某项传 null 可清除）。',
+          properties: {
+            by_model: {
+              type: 'object',
+              additionalProperties: { type: ['string', 'null'] },
+            },
+            by_tier: {
+              type: 'object',
+              additionalProperties: { type: ['string', 'null'] },
+            },
+          },
         },
         tiers: {
           type: 'object',
@@ -269,6 +288,8 @@ async function handleToolCall(name, args = {}) {
         config_path: getRouterConfigPath(),
         router_enabled: config.enabled,
         auto_select: config.auto_select,
+        model_rules_enabled: config.model_rules_enabled,
+        model_rules: config.model_rules,
         cache_max_age_hours: config.cache_max_age_hours,
         cache_fetched_at: catalog.fetched_at,
         cache_age_hours: catalog.cache_age_hours,
@@ -308,9 +329,24 @@ async function handleToolCall(name, args = {}) {
       ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
       ...(typeof args.auto_select === 'boolean' ? { auto_select: args.auto_select } : {}),
       ...(typeof args.hud_enabled === 'boolean' ? { hud_enabled: args.hud_enabled } : {}),
+      ...(typeof args.model_rules_enabled === 'boolean' ? { model_rules_enabled: args.model_rules_enabled } : {}),
       ...(args.backend ? { backend: args.backend } : {}),
       ...(args.api && typeof args.api === 'object'
         ? { api: { ...(current.api || {}), ...args.api } }
+        : {}),
+      ...(args.model_rules && typeof args.model_rules === 'object'
+        ? {
+            model_rules: {
+              by_model: {
+                ...(current.model_rules?.by_model || {}),
+                ...(args.model_rules.by_model || {}),
+              },
+              by_tier: {
+                ...(current.model_rules?.by_tier || {}),
+                ...(args.model_rules.by_tier || {}),
+              },
+            },
+          }
         : {}),
       ...(Number.isFinite(args.cache_max_age_hours)
         ? { cache_max_age_hours: args.cache_max_age_hours }

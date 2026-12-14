@@ -89,6 +89,8 @@ export const DEFAULT_ROUTER_CONFIG = {
   enabled: true,
   auto_select: true,
   hud_enabled: true,
+  // 分模型专属规则开关：开启后按目标模型/档位自动注入对应执行规则；关闭后原样透传任务
+  model_rules_enabled: true,
   // 执行引擎：auto（自动：优先 Codex CLI/Desktop 二进制，无二进制或显式配置 API 时自动直连 HTTP API）| codex-cli | api
   backend: 'auto',
   cache_max_age_hours: 12,
@@ -103,6 +105,27 @@ export const DEFAULT_ROUTER_CONFIG = {
   // 针对特定模型的默认推理强度偏好（当动态选型未显式指定 effort 时生效）
   model_effort_overrides: {
     'gpt-6.3-astra': 'medium',
+  },
+  // 分模型专属规则（优先匹配 by_model[slug]，未命中时按 by_tier[tier] 兜底）
+  model_rules: {
+    by_model: {
+      'gpt-6-luna':
+        '轻量快速模式：直接输出最终结果，简洁准确、避免冗长铺垫，尽量保持用户指定格式。',
+      'gpt-6.2-sol':
+        '工程编码模式：优先给出最小正确改动，代码清晰可维护，简明列出关键变更点与验证方式。',
+      'gpt-6.3-astra':
+        '深度推理模式：先做系统性根因分析或架构权衡，给出可复核的依据、边界风险与清晰落地方案。',
+      'gpt-6.1-terra':
+        '视觉与交互模式：聚焦界面结构、布局细节、坐标/元素状态与可观察证据，描述精准无歧义。',
+      'codex-auto-review':
+        '代码审查模式：按严重程度（高/中/低）分级指出 Bug、安全与边界风险，并给出最小修复建议。',
+    },
+    by_tier: {
+      fast: '轻量快速档位：直奔主题，快速、准确地给出精炼结果。',
+      balanced: '均衡编码档位：注重工程实用性与可维护性，给出清晰的改动与验证步骤。',
+      deep: '深度思考档位：先分析根因与权衡，再给出严谨完整的解决方案。',
+      review: '专项审查档位：重点排查逻辑缺陷、边界条件与安全隐患，按优先级列出结论。',
+    },
   },
   // 兼容快捷档位映射（也可由 Codex 直接从实时模型目录自主挑选）
   tiers: {
@@ -140,8 +163,33 @@ export function mergeRouterConfig(raw) {
   if (typeof raw.enabled === 'boolean') base.enabled = raw.enabled;
   if (typeof raw.auto_select === 'boolean') base.auto_select = raw.auto_select;
   if (typeof raw.hud_enabled === 'boolean') base.hud_enabled = raw.hud_enabled;
+  if (typeof raw.model_rules_enabled === 'boolean') base.model_rules_enabled = raw.model_rules_enabled;
   if (raw.backend === 'auto' || raw.backend === 'codex-cli' || raw.backend === 'api') {
     base.backend = raw.backend;
+  }
+  if (raw.model_rules && typeof raw.model_rules === 'object') {
+    if (raw.model_rules.by_model && typeof raw.model_rules.by_model === 'object') {
+      for (const [slug, ruleText] of Object.entries(raw.model_rules.by_model)) {
+        const k = slug.trim();
+        if (!k) continue;
+        if (ruleText === null) {
+          delete base.model_rules.by_model[k];
+        } else if (typeof ruleText === 'string' && ruleText.trim()) {
+          base.model_rules.by_model[k] = ruleText.trim();
+        }
+      }
+    }
+    if (raw.model_rules.by_tier && typeof raw.model_rules.by_tier === 'object') {
+      for (const [tierKey, ruleText] of Object.entries(raw.model_rules.by_tier)) {
+        const k = tierKey.trim();
+        if (!k) continue;
+        if (ruleText === null) {
+          delete base.model_rules.by_tier[k];
+        } else if (typeof ruleText === 'string' && ruleText.trim()) {
+          base.model_rules.by_tier[k] = ruleText.trim();
+        }
+      }
+    }
   }
   if (raw.api && typeof raw.api === 'object') {
     if (typeof raw.api.base_url === 'string') base.api.base_url = raw.api.base_url.trim();

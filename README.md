@@ -67,7 +67,8 @@ node ./scripts/install.mjs --uninstall
 ## 日常使用
 
 - 正常发消息即可，Codex 会按需自主决定直接回答或路由派发。
-- 对话快捷指令：`/route off`（关闭）、`/route on`（开启）、`/route refresh`（立即刷新最新模型列表）。
+- 对话快捷指令：`/route off`（关闭）、`/route on`（开启）、`/route refresh`（立即刷新最新模型列表）、`/route rules on|off`（开关分模型专属规则注入）。
+- **分模型专属规则（可自由开关）**：默认按目标模型（`by_model` 精确匹配优先）与档位（`by_tier` 兜底）注入不同执行规范（如 `gpt-6-luna` 极简直出、`gpt-6.2-sol` 最小正确改动、`gpt-6.3-astra` 深度根因与权衡、`codex-auto-review` 分级风险审查）；可通过 `/route rules off`、顶部 HUD 右键菜单或 `configure_router` 随时关闭（关闭后完全原样透传任务）。
 - 自然语言调参：直接让 Codex 调用 `configure_router` 修改偏好（持久化在 `~/.codex/auto-router/config.json`，即时生效，无需重装）。
 
 ## 本地自测

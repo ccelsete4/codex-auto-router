@@ -13,7 +13,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 # 1. 单实例互斥锁
 $createdNew = $false
-$script:Mutex = New-Object System.Threading.Mutex($true, 'Global\CodexAutoRouterHudOverlayV81', [ref]$createdNew)
+$script:Mutex = New-Object System.Threading.Mutex($true, 'Global\CodexAutoRouterHudOverlayV90', [ref]$createdNew)
 if (-not $createdNew) {
     exit 0
 }
@@ -161,6 +161,7 @@ public static class HudNative4 {
 
 $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
 $dataDir = Join-Path $codexHome 'auto-router'
+$routerConfigPath = Join-Path $dataDir 'config.json'
 $liveStatePath = Join-Path $dataDir 'live-state.json'
 $activeThreadStatePath = Join-Path $dataDir 'active-thread-state.json'
 $historyPath = Join-Path $dataDir 'history.jsonl'
@@ -391,7 +392,42 @@ $historyDivider = $window.FindName('HistoryDivider')
 $historyTitle = $window.FindName('HistoryTitle')
 $recentHistoryPanel = $window.FindName('RecentHistoryPanel')
 
+function Get-ModelRulesEnabled {
+    if (Test-Path $routerConfigPath) {
+        try {
+            $cfg = Get-Content $routerConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($null -ne $cfg.model_rules_enabled) { return [bool]$cfg.model_rules_enabled }
+        } catch {}
+    }
+    return $true
+}
+
+function Set-ModelRulesEnabled([bool]$enabled) {
+    try {
+        if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }
+        $cfg = @{}
+        if (Test-Path $routerConfigPath) {
+            try {
+                $existing = Get-Content $routerConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($prop in $existing.PSObject.Properties) { $cfg[$prop.Name] = $prop.Value }
+            } catch {}
+        }
+        $cfg['model_rules_enabled'] = $enabled
+        [System.IO.File]::WriteAllText($routerConfigPath, ($cfg | ConvertTo-Json -Depth 8), [System.Text.Encoding]::UTF8)
+    } catch {}
+}
+
 $ctxMenu = New-Object System.Windows.Controls.ContextMenu
+$miRules = New-Object System.Windows.Controls.MenuItem
+$miRules.Header = if (Get-ModelRulesEnabled) { '分模型规则：已开启（点击关闭）' } else { '分模型规则：已关闭（点击开启）' }
+$miRules.Add_Click({
+    $nextVal = -not (Get-ModelRulesEnabled)
+    Set-ModelRulesEnabled $nextVal
+    $miRules.Header = if ($nextVal) { '分模型规则：已开启（点击关闭）' } else { '分模型规则：已关闭（点击开启）' }
+})
+$ctxMenu.Add_Opened({
+    $miRules.Header = if (Get-ModelRulesEnabled) { '分模型规则：已开启（点击关闭）' } else { '分模型规则：已关闭（点击开启）' }
+})
 $miPin = New-Object System.Windows.Controls.MenuItem
 $miPin.Header = if ($script:PinAlways) { '切换为：贴合 Codex 窗口' } else { '切换为：始终置顶显示' }
 $miPin.Add_Click({
@@ -402,7 +438,7 @@ $miPin.Add_Click({
 $miReset = New-Object System.Windows.Controls.MenuItem
 $miReset.Header = '重置顶栏位置'
 $miReset.Add_Click({
-    $script:OffsetRightDip = 165.0
+    $script:OffsetRightDip = 185.0
     $script:OffsetTopDip = 4.0
     Save-HudPos
 })
@@ -411,6 +447,7 @@ $miExit.Header = '关闭顶栏 HUD'
 $miExit.Add_Click({
     $window.Close()
 })
+[void]$ctxMenu.Items.Add($miRules)
 [void]$ctxMenu.Items.Add($miPin)
 [void]$ctxMenu.Items.Add($miReset)
 [void]$ctxMenu.Items.Add($miExit)

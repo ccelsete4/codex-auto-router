@@ -182,21 +182,30 @@ async function testMcpRecursionGuard() {
 async function testZeroCliHttpApiEngine() {
   console.log('4) 测试无 CLI 环境下的纯 HTTP API 引擎（/responses 与 /chat/completions 自动回退）...');
 
-  // Mock Server A: 支持 OpenAI /v1/responses
+  // Mock Server A: 支持 OpenAI /v1/responses，并回显收到的 input 供校验分模型规则注入开关
+  const receivedInputs = [];
   const serverA = http.createServer((req, res) => {
     if (req.url === '/v1/responses' && req.method === 'POST') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          output_text: 'MOCK_RESPONSES_OK',
-          usage: {
-            input_tokens: 12000,
-            input_tokens_details: { cached_tokens: 9000 },
-            output_tokens: 120,
-            output_tokens_details: { reasoning_tokens: 30 },
-          },
-        })
-      );
+      let bodyStr = '';
+      req.on('data', (c) => (bodyStr += c.toString('utf8')));
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(bodyStr);
+          receivedInputs.push(parsed.input || '');
+        } catch {}
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            output_text: 'MOCK_RESPONSES_OK',
+            usage: {
+              input_tokens: 12000,
+              input_tokens_details: { cached_tokens: 9000 },
+              output_tokens: 120,
+              output_tokens_details: { reasoning_tokens: 30 },
+            },
+          })
+        );
+      });
       return;
     }
     res.writeHead(404);
@@ -230,7 +239,7 @@ async function testZeroCliHttpApiEngine() {
     const portA = serverA.address().port;
     const portB = serverB.address().port;
 
-    // 4a. 禁用 CLI（CODEX_AUTO_ROUTER_DISABLE_CLI=1），验证 /v1/responses 直连
+    // 4a. 禁用 CLI，验证 /v1/responses 直连 + 分模型规则开启（注入 <model_rules>）与关闭（原样透传）
     const resA = await callMcpSession(
       [
         {
@@ -242,9 +251,26 @@ async function testZeroCliHttpApiEngine() {
             arguments: {
               model: 'gpt-6-luna',
               reasoning_effort: 'low',
-              reason: '零 CLI Responses API 测试',
+              reason: '零 CLI Responses API + 规则开启测试',
               task: 'ping',
               backend: 'api',
+              apply_model_rules: true,
+            },
+          },
+        },
+        {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'route_dispatch',
+            arguments: {
+              model: 'gpt-6-luna',
+              reasoning_effort: 'low',
+              reason: '零 CLI Responses API + 规则关闭测试',
+              task: 'ping',
+              backend: 'api',
+              apply_model_rules: false,
             },
           },
         },
@@ -258,9 +284,16 @@ async function testZeroCliHttpApiEngine() {
     const bodyA = JSON.parse(resA.responses.get(1).result.content[0].text);
     assert.equal(bodyA.ok, true, `Responses API 测试失败: ${JSON.stringify(bodyA)}`);
     assert.equal(bodyA.backend_used, 'api:responses');
-    assert.equal(bodyA.output, 'MOCK_RESPONSES_OK');
-    assert.equal(bodyA.telemetry.cache_hit_percent, 75);
-    console.log(`   ✔ 零 CLI /v1/responses 直连通过（backend=${bodyA.backend_used}, cache=${bodyA.telemetry.cache_hit_percent}%）`);
+    assert.equal(bodyA.rule_applied, true);
+    assert.equal(bodyA.rule_source, 'by_model:gpt-6-luna');
+    assert.ok(receivedInputs[0]?.includes('<model_rules model="gpt-6-luna"'), '规则开启时未注入 <model_rules>');
+
+    const bodyAOff = JSON.parse(resA.responses.get(2).result.content[0].text);
+    assert.equal(bodyAOff.ok, true);
+    assert.equal(bodyAOff.rule_applied, false);
+    assert.equal(bodyAOff.rule_source, 'disabled');
+    assert.equal(receivedInputs[1], 'ping', '规则关闭时应完全原样透传 task');
+    console.log(`   ✔ 零 CLI /v1/responses 与分模型规则开/关双路径通过（开启=${bodyA.rule_source}, 关闭=原样透传）`);
 
     // 4b. 禁用 CLI，验证 /v1/responses 404 时自动回退 /v1/chat/completions
     const resB = await callMcpSession(

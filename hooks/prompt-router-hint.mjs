@@ -66,6 +66,24 @@ if (/^\/route\s+on\b/.test(lower)) {
   process.exit(0);
 }
 
+if (/^\/route\s+rules\s+off\b/.test(lower)) {
+  config.model_rules_enabled = false;
+  saveRouterConfig(config);
+  writeHookContext(
+    '[codex-auto-router] 分模型专属规则注入已关闭（model_rules_enabled=false），后续路由派发将原样透传任务。请用一句话向用户确认。'
+  );
+  process.exit(0);
+}
+
+if (/^\/route\s+rules\s+on\b/.test(lower)) {
+  config.model_rules_enabled = true;
+  saveRouterConfig(config);
+  writeHookContext(
+    '[codex-auto-router] 分模型专属规则注入已开启（model_rules_enabled=true），后续路由将按目标模型/档位自动附加专属规则。请用一句话向用户确认。'
+  );
+  process.exit(0);
+}
+
 if (/^\/route\s+refresh\b/.test(lower)) {
   writeHookContext(
     '[codex-auto-router] 用户请求立即刷新可用模型列表：请调用 MCP 工具 `refresh_models`（force: true）刷新最新模型清单，并简洁汇报最新可用主力模型。'
@@ -93,8 +111,9 @@ if (config.auto_select && catalog.active_models.length > 0) {
   const staleNote = catalog.cache_stale
     ? ` [缓存已超${config.cache_max_age_hours}h，如需最新模型可先调 refresh_models]`
     : '';
+  const rulesTag = config.model_rules_enabled ? 'rules=ON' : 'rules=OFF';
   summary =
-    `[codex-auto-router=AUTO] 最新主力模型: ${modelBriefs.join(' | ')}。${staleNote}` +
+    `[codex-auto-router=AUTO,${rulesTag}] 最新主力模型: ${modelBriefs.join(' | ')}。${staleNote}` +
     '由你根据任务自主决定：简单/已匹配则直接答；需换模型或推理强度时直接选最合适 model+reasoning_effort 调 `route_dispatch` 并简短标明理由。';
 } else {
   const tierSummary = Object.entries(config.tiers)
