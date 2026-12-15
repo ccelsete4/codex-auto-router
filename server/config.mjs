@@ -88,6 +88,9 @@ export function writeLiveState(state) {
 export const DEFAULT_ROUTER_CONFIG = {
   enabled: true,
   auto_select: true,
+  routing_mode: 'auto', // 'auto'（Codex 自主按任务选模型）| 'manual'（用户手动锁定模型与推理强度）
+  manual_model: 'gpt-6.2-sol',
+  manual_reasoning_effort: 'medium',
   hud_enabled: true,
   // 分模型专属规则开关：开启后按目标模型/档位自动注入对应执行规则；关闭后原样透传任务
   model_rules_enabled: true,
@@ -162,6 +165,15 @@ export function mergeRouterConfig(raw) {
 
   if (typeof raw.enabled === 'boolean') base.enabled = raw.enabled;
   if (typeof raw.auto_select === 'boolean') base.auto_select = raw.auto_select;
+  if (raw.routing_mode === 'auto' || raw.routing_mode === 'manual') {
+    base.routing_mode = raw.routing_mode;
+  }
+  if (typeof raw.manual_model === 'string' && raw.manual_model.trim()) {
+    base.manual_model = raw.manual_model.trim();
+  }
+  if (typeof raw.manual_reasoning_effort === 'string' && raw.manual_reasoning_effort.trim()) {
+    base.manual_reasoning_effort = raw.manual_reasoning_effort.trim();
+  }
   if (typeof raw.hud_enabled === 'boolean') base.hud_enabled = raw.hud_enabled;
   if (typeof raw.model_rules_enabled === 'boolean') base.model_rules_enabled = raw.model_rules_enabled;
   if (raw.backend === 'auto' || raw.backend === 'codex-cli' || raw.backend === 'api') {

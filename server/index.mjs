@@ -20,7 +20,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 const SERVER_INFO = {
   name: 'codex-auto-router',
-  version: '0.9.1',
+  version: '1.0.0',
 };
 
 /**
@@ -156,6 +156,13 @@ const TOOLS = [
       properties: {
         enabled: { type: 'boolean', description: '是否开启自动路由提示。' },
         auto_select: { type: 'boolean', description: '是否优先由 Codex 根据实时模型列表动态选型。' },
+        routing_mode: {
+          type: 'string',
+          enum: ['auto', 'manual'],
+          description: '路由模式：auto（Codex 自主按任务选模型）| manual（锁定使用 manual_model + manual_reasoning_effort）。',
+        },
+        manual_model: { type: 'string', description: '手动模式下锁定的目标模型 slug。' },
+        manual_reasoning_effort: { type: 'string', description: '手动模式下锁定的推理强度（low / medium / high / xhigh 等）。' },
         hud_enabled: { type: 'boolean', description: '是否自动显示 Codex 顶部贴合常驻 HUD 状态栏。' },
         model_rules_enabled: { type: 'boolean', description: '是否开启分模型专属规则注入（关闭后原样透传任务，不附加模型规则）。' },
         backend: {
@@ -288,6 +295,9 @@ async function handleToolCall(name, args = {}) {
         config_path: getRouterConfigPath(),
         router_enabled: config.enabled,
         auto_select: config.auto_select,
+        routing_mode: config.routing_mode,
+        manual_model: config.manual_model,
+        manual_reasoning_effort: config.manual_reasoning_effort,
         model_rules_enabled: config.model_rules_enabled,
         model_rules: config.model_rules,
         cache_max_age_hours: config.cache_max_age_hours,
@@ -328,6 +338,13 @@ async function handleToolCall(name, args = {}) {
       ...current,
       ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
       ...(typeof args.auto_select === 'boolean' ? { auto_select: args.auto_select } : {}),
+      ...(args.routing_mode ? { routing_mode: args.routing_mode } : {}),
+      ...(typeof args.manual_model === 'string' && args.manual_model.trim()
+        ? { manual_model: args.manual_model.trim() }
+        : {}),
+      ...(typeof args.manual_reasoning_effort === 'string' && args.manual_reasoning_effort.trim()
+        ? { manual_reasoning_effort: args.manual_reasoning_effort.trim() }
+        : {}),
       ...(typeof args.hud_enabled === 'boolean' ? { hud_enabled: args.hud_enabled } : {}),
       ...(typeof args.model_rules_enabled === 'boolean' ? { model_rules_enabled: args.model_rules_enabled } : {}),
       ...(args.backend ? { backend: args.backend } : {}),

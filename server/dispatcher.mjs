@@ -380,6 +380,7 @@ export async function dispatchToModel({
   const historyEntry = {
     timestamp: new Date().toISOString(),
     ok,
+    routing_mode: selection.routing_mode,
     tier: selection.tier,
     model: selection.model,
     reasoning_effort: selection.reasoning_effort,
@@ -403,6 +404,7 @@ export async function dispatchToModel({
     running_count: runningSnapshot.running_count,
     started_at_ms: null,
     ok,
+    routing_mode: selection.routing_mode,
     model: selection.model,
     reasoning_effort: selection.reasoning_effort,
     tier: selection.tier,

@@ -519,10 +519,21 @@ export async function refreshModelCatalog({ force = false, maxAgeHours = 12, tim
 export function resolveModelSelection({ requestedModel, requestedEffort, tier, config, catalog }) {
   const tiers = config.tiers || {};
   const overrides = config.model_effort_overrides || {};
-  const resolvedTier = requestedModel ? 'auto' : tier && tiers[tier] ? tier : 'balanced';
+  const routingMode = config?.routing_mode === 'manual' ? 'manual' : 'auto';
+  const isManualLocked = routingMode === 'manual' && typeof config.manual_model === 'string' && config.manual_model.trim().length > 0;
+
+  const resolvedTier = isManualLocked
+    ? 'manual'
+    : requestedModel
+      ? 'auto'
+      : tier && tiers[tier]
+        ? tier
+        : 'balanced';
   const tierSpec = tiers[resolvedTier] || tiers.balanced || { model: 'gpt-6.2-sol', reasoning_effort: 'medium' };
 
-  let targetModel = (requestedModel || tierSpec.model || catalog.default_model || 'gpt-6.2-sol').trim();
+  let targetModel = isManualLocked
+    ? config.manual_model.trim()
+    : (requestedModel || tierSpec.model || catalog.default_model || 'gpt-6.2-sol').trim();
   let fallbackUsed = false;
   let fallbackReason = null;
 
@@ -541,8 +552,9 @@ export function resolveModelSelection({ requestedModel, requestedEffort, tier, c
     matched = fallbackModel;
   }
 
-  // 推理强度解析优先级：显式参数 > 个人模型偏好 model_effort_overrides > tier 配置 > 模型默认
+  // 推理强度解析优先级：手动模式锁定 > 显式参数 > 个人模型偏好 model_effort_overrides > tier 配置 > 模型默认
   let targetEffort = (
+    (isManualLocked ? config.manual_reasoning_effort : null) ||
     requestedEffort ||
     overrides[targetModel] ||
     (requestedModel ? null : tierSpec.reasoning_effort) ||
@@ -565,6 +577,7 @@ export function resolveModelSelection({ requestedModel, requestedEffort, tier, c
   }
 
   return {
+    routing_mode: routingMode,
     tier: resolvedTier,
     model: targetModel,
     reasoning_effort: targetEffort,

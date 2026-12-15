@@ -38,4 +38,5 @@ description: 实时感知并按需刷新本机 Codex 最新可用模型列表，
 - 用户说“以后某模型默认用某 effort”“修改档位”“开关自动路由” → 调用 `configure_router`（即时写入 `~/.codex/auto-router/config.json`，下一轮立即生效）。
 - 用户想查历史与命中统计 → 调用 `get_route_stats`。
 - 用户想开启/关闭分模型专属规则（或自定义某模型的规则）→ 调用 `configure_router` 修改 `model_rules_enabled` / `model_rules`（即时生效）；单次派发也可通过 `route_dispatch` 的 `apply_model_rules` 参数临时覆盖。
-- 快捷指令：`/route off`、`/route on`、`/route refresh`、`/route rules on`、`/route rules off`。
+- 用户想切换「Codex 自动选模型」还是「用户手动指定模型」→ 调用 `configure_router` 修改 `routing_mode`（`"auto"` | `"manual"`）、`manual_model` 与 `manual_reasoning_effort`；在 `"manual"` 模式下，无论如何传参都会强制走用户锁定的模型与强度。
+- 快捷指令：`/route off`、`/route on`、`/route auto`、`/route manual <model> [effort]`、`/route refresh`、`/route rules on`、`/route rules off`。

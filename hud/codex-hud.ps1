@@ -13,7 +13,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 # 1. 单实例互斥锁
 $createdNew = $false
-$script:Mutex = New-Object System.Threading.Mutex($true, 'Global\CodexAutoRouterHudOverlayV91', [ref]$createdNew)
+$script:Mutex = New-Object System.Threading.Mutex($true, 'Global\CodexAutoRouterHudOverlayV100', [ref]$createdNew)
 if (-not $createdNew) {
     exit 0
 }
@@ -162,6 +162,7 @@ public static class HudNative4 {
 $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
 $dataDir = Join-Path $codexHome 'auto-router'
 $routerConfigPath = Join-Path $dataDir 'config.json'
+$modelsCachePath = Join-Path $codexHome 'models_cache.json'
 $liveStatePath = Join-Path $dataDir 'live-state.json'
 $activeThreadStatePath = Join-Path $dataDir 'active-thread-state.json'
 $historyPath = Join-Path $dataDir 'history.jsonl'
@@ -341,8 +342,36 @@ function Save-HudPos {
                     </Grid>
                 </StackPanel>
 
-                <!-- 分割线 + 分模型专属规则可视拨动开关（左键点击即刻切换） -->
+                <!-- 分割线 + 自动路由模式开关（ON=Codex 自己选模型；OFF=用户手动选模型与推理强度） -->
                 <Border Height="1" Background="#16FFFFFF" Margin="0,0,0,8"/>
+                <Grid Margin="0,0,0,6">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Orientation="Vertical" VerticalAlignment="Center">
+                        <TextBlock Text="自动路由" Foreground="#E5E7EB" FontSize="12" FontWeight="SemiBold" FontFamily="Segoe UI, Microsoft YaHei UI"/>
+                        <TextBlock x:Name="AutoRouteSubText" Text="已开启 · 由 Codex 自主按任务选模型" Foreground="#9CA3AF" FontSize="10.5" Margin="0,1,0,0" FontFamily="Segoe UI, Microsoft YaHei UI"/>
+                    </StackPanel>
+                    <Border x:Name="AutoRouteToggleBtn" Grid.Column="1" Width="46" Height="22" CornerRadius="11" Background="#22C55E" Cursor="Hand" VerticalAlignment="Center" Padding="2">
+                        <Grid>
+                            <TextBlock x:Name="AutoRouteToggleLabel" Text="ON" Foreground="#FFFFFF" FontSize="9.5" FontWeight="Bold" HorizontalAlignment="Left" Margin="5,0,0,0" VerticalAlignment="Center" FontFamily="Segoe UI"/>
+                            <Ellipse x:Name="AutoRouteToggleKnob" Width="16" Height="16" Fill="#FFFFFF" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                        </Grid>
+                    </Border>
+                </Grid>
+
+                <!-- 手动模式选择器（仅在关闭自动路由时展开，面板内嵌暗色胶囊按钮，无外部弹窗遮挡） -->
+                <Border x:Name="ManualPickerPanel" Visibility="Collapsed" Background="#16FFFFFF" CornerRadius="8" Padding="8,7,8,7" Margin="0,0,0,8">
+                    <StackPanel Orientation="Vertical">
+                        <TextBlock Text="选择模型" Foreground="#9CA3AF" FontSize="10.5" Margin="0,0,0,5" FontFamily="Segoe UI, Microsoft YaHei UI"/>
+                        <WrapPanel x:Name="ManualModelsWrap" Orientation="Horizontal" Margin="0,0,0,6"/>
+                        <TextBlock Text="推理强度" Foreground="#9CA3AF" FontSize="10.5" Margin="0,0,0,5" FontFamily="Segoe UI, Microsoft YaHei UI"/>
+                        <WrapPanel x:Name="ManualEffortsWrap" Orientation="Horizontal"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- 分模型专属规则可视拨动开关（左键点击即刻切换） -->
                 <Grid Margin="0,0,0,8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
@@ -405,6 +434,13 @@ $valSystem = $window.FindName('ValSystem')
 $valReasoning = $window.FindName('ValReasoning')
 $valCacheSpeed = $window.FindName('ValCacheSpeed')
 $valRemaining = $window.FindName('ValRemaining')
+$autoRouteSubText = $window.FindName('AutoRouteSubText')
+$autoRouteToggleBtn = $window.FindName('AutoRouteToggleBtn')
+$autoRouteToggleLabel = $window.FindName('AutoRouteToggleLabel')
+$autoRouteToggleKnob = $window.FindName('AutoRouteToggleKnob')
+$manualPickerPanel = $window.FindName('ManualPickerPanel')
+$manualModelsWrap = $window.FindName('ManualModelsWrap')
+$manualEffortsWrap = $window.FindName('ManualEffortsWrap')
 $rulesSubText = $window.FindName('RulesSubText')
 $rulesToggleBtn = $window.FindName('RulesToggleBtn')
 $rulesToggleLabel = $window.FindName('RulesToggleLabel')
@@ -415,29 +451,200 @@ $historyDivider = $window.FindName('HistoryDivider')
 $historyTitle = $window.FindName('HistoryTitle')
 $recentHistoryPanel = $window.FindName('RecentHistoryPanel')
 
-function Get-ModelRulesEnabled {
+function Read-RouterConfigObj {
     if (Test-Path $routerConfigPath) {
         try {
-            $cfg = Get-Content $routerConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($null -ne $cfg.model_rules_enabled) { return [bool]$cfg.model_rules_enabled }
+            return (Get-Content $routerConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json)
         } catch {}
     }
+    return $null
+}
+
+function Save-RouterConfigPatch([hashtable]$patch) {
+    try {
+        if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }
+        $cfg = @{}
+        $existing = Read-RouterConfigObj
+        if ($null -ne $existing) {
+            foreach ($prop in $existing.PSObject.Properties) { $cfg[$prop.Name] = $prop.Value }
+        }
+        foreach ($k in $patch.Keys) { $cfg[$k] = $patch[$k] }
+        [System.IO.File]::WriteAllText($routerConfigPath, ($cfg | ConvertTo-Json -Depth 8), [System.Text.Encoding]::UTF8)
+    } catch {}
+}
+
+function Get-RouterModeState {
+    $cfg = Read-RouterConfigObj
+    $mode = if ($cfg -and $cfg.routing_mode -eq 'manual') { 'manual' } else { 'auto' }
+    $mModel = if ($cfg -and $cfg.manual_model) { [string]$cfg.manual_model } else { 'gpt-6.2-sol' }
+    $mEffort = if ($cfg -and $cfg.manual_reasoning_effort) { [string]$cfg.manual_reasoning_effort } else { 'medium' }
+    return @{
+        routing_mode = $mode
+        manual_model = $mModel
+        manual_reasoning_effort = $mEffort
+    }
+}
+
+function Get-ActiveModelsForPicker {
+    $list = @()
+    if (Test-Path $modelsCachePath) {
+        try {
+            $cache = Get-Content $modelsCachePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $models = @($cache.models | Sort-Object { if ($null -ne $_.priority) { [int]$_.priority } else { 999 } })
+            foreach ($m in $models) {
+                if (-not $m.slug) { continue }
+                $desc = [string]$m.description
+                $isLegacy = $desc -match '\b(legacy|previous generation)\b'
+                $isReview = $m.slug -match 'review'
+                if (($m.visibility -eq 'list' -and -not $isLegacy) -or $isReview) {
+                    $effs = @()
+                    if ($m.supported_reasoning_levels) {
+                        foreach ($rl in $m.supported_reasoning_levels) {
+                            if ($rl.effort) { $effs += [string]$rl.effort }
+                        }
+                    }
+                    if ($effs.Count -eq 0) { $effs = @('low', 'medium', 'high') }
+                    $list += @{ slug = [string]$m.slug; efforts = $effs }
+                }
+            }
+        } catch {}
+    }
+    if ($list.Count -eq 0) {
+        $list = @(
+            @{ slug = 'gpt-6.3-astra'; efforts = @('low', 'medium', 'high', 'xhigh') },
+            @{ slug = 'gpt-6.2-sol'; efforts = @('low', 'medium', 'high', 'xhigh') },
+            @{ slug = 'gpt-6.1-terra'; efforts = @('low', 'medium', 'high', 'xhigh') },
+            @{ slug = 'gpt-6-luna'; efforts = @('low', 'medium', 'high', 'xhigh') },
+            @{ slug = 'codex-auto-review'; efforts = @('low', 'medium', 'high', 'xhigh') }
+        )
+    }
+    return $list
+}
+
+function Rebuild-ManualPickerControls($modeState) {
+    $bc = New-Object System.Windows.Media.BrushConverter
+    $manualModelsWrap.Children.Clear()
+    $manualEffortsWrap.Children.Clear()
+
+    $models = Get-ActiveModelsForPicker
+    $selectedModel = $modeState.manual_model
+    $selectedEffort = $modeState.manual_reasoning_effort
+    $matchedEfforts = @('low', 'medium', 'high', 'xhigh')
+
+    foreach ($m in $models) {
+        $slug = $m.slug
+        $isSelected = ($slug -eq $selectedModel)
+        if ($isSelected -and $m.efforts.Count -gt 0) {
+            $matchedEfforts = @($m.efforts | Where-Object { $_ -in @('low', 'medium', 'high', 'xhigh', 'max') })
+            if ($matchedEfforts.Count -eq 0) { $matchedEfforts = $m.efforts }
+        }
+        $pill = New-Object System.Windows.Controls.Border
+        $pill.CornerRadius = New-Object System.Windows.CornerRadius(6)
+        $pill.Padding = New-Object System.Windows.Thickness(7, 3, 7, 3)
+        $pill.Margin = New-Object System.Windows.Thickness(0, 0, 5, 5)
+        $pill.Cursor = [System.Windows.Input.Cursors]::Hand
+        $pill.BorderThickness = New-Object System.Windows.Thickness(1)
+        if ($isSelected) {
+            $pill.Background = $bc.ConvertFromString('#2563EB')
+            $pill.BorderBrush = $bc.ConvertFromString('#60A5FA')
+        } else {
+            $pill.Background = $bc.ConvertFromString('#1E222B')
+            $pill.BorderBrush = $bc.ConvertFromString('#26FFFFFF')
+        }
+        $tb = New-Object System.Windows.Controls.TextBlock
+        $tb.Text = $slug
+        $tb.FontSize = 11
+        $tb.FontWeight = if ($isSelected) { [System.Windows.FontWeights]::SemiBold } else { [System.Windows.FontWeights]::Normal }
+        $tb.Foreground = $bc.ConvertFromString($(if ($isSelected) { '#FFFFFF' } else { '#CBD5E1' }))
+        $pill.Child = $tb
+        $pill.Tag = $slug
+        $pill.Add_MouseLeftButtonUp({
+            param($sender, $ev)
+            $ev.Handled = $true
+            $chosen = [string]$sender.Tag
+            Save-RouterConfigPatch @{ routing_mode = 'manual'; manual_model = $chosen }
+            Update-AutoRouteUi (Get-RouterModeState)
+        })
+        [void]$manualModelsWrap.Children.Add($pill)
+    }
+
+    foreach ($ef in $matchedEfforts) {
+        $isSelEff = ($ef -eq $selectedEffort)
+        $ep = New-Object System.Windows.Controls.Border
+        $ep.CornerRadius = New-Object System.Windows.CornerRadius(6)
+        $ep.Padding = New-Object System.Windows.Thickness(8, 2.5, 8, 2.5)
+        $ep.Margin = New-Object System.Windows.Thickness(0, 0, 5, 2)
+        $ep.Cursor = [System.Windows.Input.Cursors]::Hand
+        $ep.BorderThickness = New-Object System.Windows.Thickness(1)
+        if ($isSelEff) {
+            $ep.Background = $bc.ConvertFromString('#0284C7')
+            $ep.BorderBrush = $bc.ConvertFromString('#38BDF8')
+        } else {
+            $ep.Background = $bc.ConvertFromString('#1E222B')
+            $ep.BorderBrush = $bc.ConvertFromString('#26FFFFFF')
+        }
+        $etb = New-Object System.Windows.Controls.TextBlock
+        $etb.Text = $ef
+        $etb.FontSize = 10.5
+        $etb.FontWeight = if ($isSelEff) { [System.Windows.FontWeights]::SemiBold } else { [System.Windows.FontWeights]::Normal }
+        $etb.Foreground = $bc.ConvertFromString($(if ($isSelEff) { '#FFFFFF' } else { '#CBD5E1' }))
+        $ep.Child = $etb
+        $ep.Tag = $ef
+        $ep.Add_MouseLeftButtonUp({
+            param($sender, $ev)
+            $ev.Handled = $true
+            $chosenEff = [string]$sender.Tag
+            Save-RouterConfigPatch @{ routing_mode = 'manual'; manual_reasoning_effort = $chosenEff }
+            Update-AutoRouteUi (Get-RouterModeState)
+        })
+        [void]$manualEffortsWrap.Children.Add($ep)
+    }
+}
+
+function Update-AutoRouteUi($modeState) {
+    $bc = New-Object System.Windows.Media.BrushConverter
+    $isAuto = ($modeState.routing_mode -ne 'manual')
+    if ($isAuto) {
+        $autoRouteToggleBtn.Background = $bc.ConvertFromString('#22C55E')
+        $autoRouteToggleLabel.Text = 'ON'
+        $autoRouteToggleLabel.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Left
+        $autoRouteToggleLabel.Margin = New-Object System.Windows.Thickness(5, 0, 0, 0)
+        $autoRouteToggleKnob.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right
+        $autoRouteSubText.Text = '已开启 · 由 Codex 自主按任务选模型'
+        $autoRouteSubText.Foreground = $bc.ConvertFromString('#9CA3AF')
+        $manualPickerPanel.Visibility = [System.Windows.Visibility]::Collapsed
+    } else {
+        $autoRouteToggleBtn.Background = $bc.ConvertFromString('#374151')
+        $autoRouteToggleLabel.Text = 'OFF'
+        $autoRouteToggleLabel.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right
+        $autoRouteToggleLabel.Margin = New-Object System.Windows.Thickness(0, 0, 4, 0)
+        $autoRouteToggleKnob.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Left
+        $autoRouteSubText.Text = "手动锁定 · $($modeState.manual_model) ($($modeState.manual_reasoning_effort))"
+        $autoRouteSubText.Foreground = $bc.ConvertFromString('#60A5FA')
+        Rebuild-ManualPickerControls $modeState
+        $manualPickerPanel.Visibility = [System.Windows.Visibility]::Visible
+    }
+}
+
+$autoRouteToggleBtn.Add_MouseLeftButtonUp({
+    param($s, $e)
+    $e.Handled = $true
+    $cur = Get-RouterModeState
+    $nextMode = if ($cur.routing_mode -eq 'manual') { 'auto' } else { 'manual' }
+    Save-RouterConfigPatch @{ routing_mode = $nextMode }
+    $updated = Get-RouterModeState
+    Update-AutoRouteUi $updated
+    $miAutoRoute.Header = if ($updated.routing_mode -eq 'manual') { '自动路由：手动选模型（点击切回自动）' } else { '自动路由：Codex 自主选型（点击切手动）' }
+})
+
+function Get-ModelRulesEnabled {
+    $cfg = Read-RouterConfigObj
+    if ($cfg -and $null -ne $cfg.model_rules_enabled) { return [bool]$cfg.model_rules_enabled }
     return $true
 }
 
 function Set-ModelRulesEnabled([bool]$enabled) {
-    try {
-        if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }
-        $cfg = @{}
-        if (Test-Path $routerConfigPath) {
-            try {
-                $existing = Get-Content $routerConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                foreach ($prop in $existing.PSObject.Properties) { $cfg[$prop.Name] = $prop.Value }
-            } catch {}
-        }
-        $cfg['model_rules_enabled'] = $enabled
-        [System.IO.File]::WriteAllText($routerConfigPath, ($cfg | ConvertTo-Json -Depth 8), [System.Text.Encoding]::UTF8)
-    } catch {}
+    Save-RouterConfigPatch @{ model_rules_enabled = $enabled }
 }
 
 function Update-RulesToggleUi([bool]$enabled) {
@@ -472,6 +679,17 @@ $rulesToggleBtn.Add_MouseLeftButtonUp({
 
 $script:IsContextMenuOpen = $false
 $ctxMenu = New-Object System.Windows.Controls.ContextMenu
+$miAutoRoute = New-Object System.Windows.Controls.MenuItem
+$initMode = Get-RouterModeState
+$miAutoRoute.Header = if ($initMode.routing_mode -eq 'manual') { '自动路由：手动选模型（点击切回自动）' } else { '自动路由：Codex 自主选型（点击切手动）' }
+$miAutoRoute.Add_Click({
+    $cur = Get-RouterModeState
+    $nextMode = if ($cur.routing_mode -eq 'manual') { 'auto' } else { 'manual' }
+    Save-RouterConfigPatch @{ routing_mode = $nextMode }
+    $updated = Get-RouterModeState
+    Update-AutoRouteUi $updated
+    $miAutoRoute.Header = if ($updated.routing_mode -eq 'manual') { '自动路由：手动选模型（点击切回自动）' } else { '自动路由：Codex 自主选型（点击切手动）' }
+})
 $miRules = New-Object System.Windows.Controls.MenuItem
 $miRules.Header = if (Get-ModelRulesEnabled) { '分模型规则：已开启（点击关闭）' } else { '分模型规则：已关闭（点击开启）' }
 $miRules.Add_Click({
@@ -483,6 +701,8 @@ $miRules.Add_Click({
 $ctxMenu.Add_Opened({
     $script:IsContextMenuOpen = $true
     $detailCard.Visibility = [System.Windows.Visibility]::Collapsed
+    $curM = Get-RouterModeState
+    $miAutoRoute.Header = if ($curM.routing_mode -eq 'manual') { '自动路由：手动选模型（点击切回自动）' } else { '自动路由：Codex 自主选型（点击切手动）' }
     $miRules.Header = if (Get-ModelRulesEnabled) { '分模型规则：已开启（点击关闭）' } else { '分模型规则：已关闭（点击开启）' }
 })
 $ctxMenu.Add_Closed({
@@ -507,6 +727,7 @@ $miExit.Header = '关闭顶栏 HUD'
 $miExit.Add_Click({
     $window.Close()
 })
+[void]$ctxMenu.Items.Add($miAutoRoute)
 [void]$ctxMenu.Items.Add($miRules)
 [void]$ctxMenu.Items.Add($miPin)
 [void]$ctxMenu.Items.Add($miReset)
@@ -750,6 +971,7 @@ function Render-State {
         $reasonDetailText.Visibility = [System.Windows.Visibility]::Collapsed
     }
 
+    Update-AutoRouteUi (Get-RouterModeState)
     Update-RulesToggleUi (Get-ModelRulesEnabled)
     # 刷新最近 3 条路由历史
     $recentHistoryPanel.Children.Clear()
@@ -919,6 +1141,7 @@ $timer.Add_Tick({
                                ($pt.Y -ge ($curSelfRect.Top - $pad)) -and ($pt.Y -le ($curSelfRect.Bottom + $pad))
                     if ($isHover -or $env:CODEX_HUD_FORCE_EXPAND -eq '1') {
                         if ($detailCard.Visibility -ne [System.Windows.Visibility]::Visible) {
+                            Update-AutoRouteUi (Get-RouterModeState)
                             Update-RulesToggleUi (Get-ModelRulesEnabled)
                             $detailCard.Visibility = [System.Windows.Visibility]::Visible
                         }

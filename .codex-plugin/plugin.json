@@ -1,6 +1,6 @@
 {
   "name": "codex-auto-router",
-  "version": "0.9.1",
+  "version": "1.0.0",
   "description": "让 Codex 根据任务复杂度与对话上下文自主判断并路由到最合适的模型与推理强度。",
   "author": {
     "name": "ccelsete4",

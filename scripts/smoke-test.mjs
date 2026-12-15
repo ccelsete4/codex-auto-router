@@ -6,7 +6,9 @@
 // 4. 可选（传 --live）：执行一次真实的轻量路由派发（tier: "fast"），验证 OAuth 复用与回传。
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
@@ -42,6 +44,41 @@ function testHook() {
   const refreshOut = JSON.parse(refreshCmd.stdout);
   assert.ok(refreshOut.hookSpecificOutput?.additionalContext?.includes('refresh_models'));
   console.log('   ✔ /route refresh 快捷指令 Hook 通过');
+
+  // 使用临时隔离 CODEX_HOME 测试 /route manual 与 /route auto，避免污染用户本地真实配置
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-router-hook-'));
+  try {
+    const manualCmd = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ prompt: '/route manual gpt-6.3-astra medium' }),
+      encoding: 'utf8',
+      env: { ...process.env, CODEX_HOME: tmpHome, CODEX_AUTO_ROUTER_DEPTH: '0' },
+    });
+    assert.equal(manualCmd.status, 0);
+    const manualOut = JSON.parse(manualCmd.stdout);
+    assert.ok(manualOut.hookSpecificOutput?.additionalContext?.includes('routing_mode=manual'));
+    assert.ok(manualOut.hookSpecificOutput?.additionalContext?.includes('gpt-6.3-astra(medium)'));
+
+    const manualPrompt = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ prompt: '正常对话测试' }),
+      encoding: 'utf8',
+      env: { ...process.env, CODEX_HOME: tmpHome, CODEX_AUTO_ROUTER_DEPTH: '0' },
+    });
+    assert.equal(manualPrompt.status, 0);
+    const manualPromptOut = JSON.parse(manualPrompt.stdout);
+    assert.ok(manualPromptOut.hookSpecificOutput?.additionalContext?.includes('codex-auto-router=MANUAL'));
+
+    const autoCmd = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ prompt: '/route auto' }),
+      encoding: 'utf8',
+      env: { ...process.env, CODEX_HOME: tmpHome, CODEX_AUTO_ROUTER_DEPTH: '0' },
+    });
+    assert.equal(autoCmd.status, 0);
+    const autoOut = JSON.parse(autoCmd.stdout);
+    assert.ok(autoOut.hookSpecificOutput?.additionalContext?.includes('routing_mode=auto'));
+    console.log('   ✔ /route manual & /route auto 快捷指令与状态提示 Hook 通过');
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 
   const nested = spawnSync(process.execPath, [hookScript], {
     input: JSON.stringify({ prompt: '子进程测试' }),
@@ -325,6 +362,67 @@ async function testZeroCliHttpApiEngine() {
     assert.equal(bodyB.output, 'MOCK_CHAT_FALLBACK_OK');
     assert.equal(bodyB.telemetry.cache_hit_percent, 50);
     console.log(`   ✔ 零 CLI /v1/chat/completions 自动回退通过（backend=${bodyB.backend_used}, cache=${bodyB.telemetry.cache_hit_percent}%）`);
+    // 4c. 验证手动模式锁定模型与推理强度（使用隔离 CODEX_HOME，不改动真实用户配置）
+    const tmpMcpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-router-mcp-'));
+    try {
+      const resManual = await callMcpSession(
+        [
+          {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: {
+              name: 'configure_router',
+              arguments: {
+                routing_mode: 'manual',
+                manual_model: 'gpt-6.3-astra',
+                manual_reasoning_effort: 'medium',
+              },
+            },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: {
+              name: 'route_dispatch',
+              arguments: {
+                model: 'gpt-6-luna',
+                reasoning_effort: 'low',
+                reason: '手动锁定模式强制校验',
+                task: 'ping',
+                backend: 'api',
+              },
+            },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: {
+              name: 'configure_router',
+              arguments: { routing_mode: 'auto' },
+            },
+          },
+        ],
+        {
+          CODEX_HOME: tmpMcpHome,
+          CODEX_AUTO_ROUTER_DISABLE_CLI: '1',
+          OPENAI_API_KEY: 'test-mock-key',
+          OPENAI_BASE_URL: `http://127.0.0.1:${portA}/v1`,
+        }
+      );
+      const bodyManual = JSON.parse(resManual.responses.get(2).result.content[0].text);
+      assert.equal(bodyManual.ok, true, `手动锁定模式执行失败: ${JSON.stringify(bodyManual)}`);
+      assert.equal(bodyManual.routing_mode, 'manual');
+      assert.equal(bodyManual.model, 'gpt-6.3-astra');
+      assert.equal(bodyManual.reasoning_effort, 'medium');
+      const bodyRestored = JSON.parse(resManual.responses.get(3).result.content[0].text);
+      assert.equal(bodyRestored.config.routing_mode, 'auto');
+      console.log('   ✔ 手动选模型锁定（manual_model 强制覆盖传参）与切回自动路由通过');
+    } finally {
+      fs.rmSync(tmpMcpHome, { recursive: true, force: true });
+    }
   } finally {
     serverA.close();
     serverB.close();
