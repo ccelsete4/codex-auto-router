@@ -13,7 +13,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 # 1. 单实例互斥锁
 $createdNew = $false
-$script:Mutex = New-Object System.Threading.Mutex($true, 'Global\CodexAutoRouterHudOverlayV90', [ref]$createdNew)
+$script:Mutex = New-Object System.Threading.Mutex($true, 'Global\CodexAutoRouterHudOverlayV91', [ref]$createdNew)
 if (-not $createdNew) {
     exit 0
 }
@@ -341,7 +341,26 @@ function Save-HudPos {
                     </Grid>
                 </StackPanel>
 
-                <!-- 分割线 + 路由决策信息 -->
+                <!-- 分割线 + 分模型专属规则可视拨动开关（左键点击即刻切换） -->
+                <Border Height="1" Background="#16FFFFFF" Margin="0,0,0,8"/>
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Orientation="Vertical" VerticalAlignment="Center">
+                        <TextBlock Text="分模型专属规则" Foreground="#E5E7EB" FontSize="12" FontWeight="SemiBold" FontFamily="Segoe UI, Microsoft YaHei UI"/>
+                        <TextBlock x:Name="RulesSubText" Text="已开启 · 按目标模型自动套用专属规则" Foreground="#6B7280" FontSize="10.5" Margin="0,1,0,0" FontFamily="Segoe UI, Microsoft YaHei UI"/>
+                    </StackPanel>
+                    <Border x:Name="RulesToggleBtn" Grid.Column="1" Width="46" Height="22" CornerRadius="11" Background="#22C55E" Cursor="Hand" VerticalAlignment="Center" Padding="2">
+                        <Grid>
+                            <TextBlock x:Name="RulesToggleLabel" Text="ON" Foreground="#FFFFFF" FontSize="9.5" FontWeight="Bold" HorizontalAlignment="Left" Margin="5,0,0,0" VerticalAlignment="Center" FontFamily="Segoe UI"/>
+                            <Ellipse x:Name="RulesToggleKnob" Width="16" Height="16" Fill="#FFFFFF" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                        </Grid>
+                    </Border>
+                </Grid>
+
+                <!-- 路由决策信息 -->
                 <Border Height="1" Background="#16FFFFFF" Margin="0,0,0,8"/>
                 <Grid Margin="0,0,0,4">
                     <TextBlock Text="当前路由模型" Foreground="#9CA3AF" FontSize="11.5" FontFamily="Segoe UI, Microsoft YaHei UI"/>
@@ -386,6 +405,10 @@ $valSystem = $window.FindName('ValSystem')
 $valReasoning = $window.FindName('ValReasoning')
 $valCacheSpeed = $window.FindName('ValCacheSpeed')
 $valRemaining = $window.FindName('ValRemaining')
+$rulesSubText = $window.FindName('RulesSubText')
+$rulesToggleBtn = $window.FindName('RulesToggleBtn')
+$rulesToggleLabel = $window.FindName('RulesToggleLabel')
+$rulesToggleKnob = $window.FindName('RulesToggleKnob')
 $valRouteMeta = $window.FindName('ValRouteMeta')
 $reasonDetailText = $window.FindName('ReasonDetailText')
 $historyDivider = $window.FindName('HistoryDivider')
@@ -417,16 +440,53 @@ function Set-ModelRulesEnabled([bool]$enabled) {
     } catch {}
 }
 
+function Update-RulesToggleUi([bool]$enabled) {
+    $bc = New-Object System.Windows.Media.BrushConverter
+    if ($enabled) {
+        $rulesToggleBtn.Background = $bc.ConvertFromString('#22C55E')
+        $rulesToggleLabel.Text = 'ON'
+        $rulesToggleLabel.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Left
+        $rulesToggleLabel.Margin = New-Object System.Windows.Thickness(5, 0, 0, 0)
+        $rulesToggleKnob.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right
+        $rulesSubText.Text = '已开启 · 按目标模型自动套用专属规则'
+        $rulesSubText.Foreground = $bc.ConvertFromString('#9CA3AF')
+    } else {
+        $rulesToggleBtn.Background = $bc.ConvertFromString('#374151')
+        $rulesToggleLabel.Text = 'OFF'
+        $rulesToggleLabel.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right
+        $rulesToggleLabel.Margin = New-Object System.Windows.Thickness(0, 0, 4, 0)
+        $rulesToggleKnob.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Left
+        $rulesSubText.Text = '已关闭 · 路由派发原样透传任务'
+        $rulesSubText.Foreground = $bc.ConvertFromString('#6B7280')
+    }
+}
+
+$rulesToggleBtn.Add_MouseLeftButtonUp({
+    param($s, $e)
+    $e.Handled = $true
+    $nextVal = -not (Get-ModelRulesEnabled)
+    Set-ModelRulesEnabled $nextVal
+    Update-RulesToggleUi $nextVal
+    $miRules.Header = if ($nextVal) { '分模型规则：已开启（点击关闭）' } else { '分模型规则：已关闭（点击开启）' }
+})
+
+$script:IsContextMenuOpen = $false
 $ctxMenu = New-Object System.Windows.Controls.ContextMenu
 $miRules = New-Object System.Windows.Controls.MenuItem
 $miRules.Header = if (Get-ModelRulesEnabled) { '分模型规则：已开启（点击关闭）' } else { '分模型规则：已关闭（点击开启）' }
 $miRules.Add_Click({
     $nextVal = -not (Get-ModelRulesEnabled)
     Set-ModelRulesEnabled $nextVal
+    Update-RulesToggleUi $nextVal
     $miRules.Header = if ($nextVal) { '分模型规则：已开启（点击关闭）' } else { '分模型规则：已关闭（点击开启）' }
 })
 $ctxMenu.Add_Opened({
+    $script:IsContextMenuOpen = $true
+    $detailCard.Visibility = [System.Windows.Visibility]::Collapsed
     $miRules.Header = if (Get-ModelRulesEnabled) { '分模型规则：已开启（点击关闭）' } else { '分模型规则：已关闭（点击开启）' }
+})
+$ctxMenu.Add_Closed({
+    $script:IsContextMenuOpen = $false
 })
 $miPin = New-Object System.Windows.Controls.MenuItem
 $miPin.Header = if ($script:PinAlways) { '切换为：贴合 Codex 窗口' } else { '切换为：始终置顶显示' }
@@ -690,6 +750,7 @@ function Render-State {
         $reasonDetailText.Visibility = [System.Windows.Visibility]::Collapsed
     }
 
+    Update-RulesToggleUi (Get-ModelRulesEnabled)
     # 刷新最近 3 条路由历史
     $recentHistoryPanel.Children.Clear()
     if (Test-Path $historyPath) {
@@ -841,14 +902,16 @@ $timer.Add_Tick({
                 if ($prev -eq [IntPtr]::Zero) { [HudNative4]::HWND_NOTOPMOST } else { $prev }
             }
 
-            if ($insertAfter -ne [HudNative4]::HWND_TOPMOST) {
-                [void][HudNative4]::SetWindowPos($selfHwnd, [HudNative4]::HWND_NOTOPMOST, $targetX, $targetY, 0, 0, ([HudNative4]::SWP_NOSIZE -bor [HudNative4]::SWP_NOACTIVATE))
+            if (-not $script:IsContextMenuOpen) {
+                if ($insertAfter -ne [HudNative4]::HWND_TOPMOST) {
+                    [void][HudNative4]::SetWindowPos($selfHwnd, [HudNative4]::HWND_NOTOPMOST, $targetX, $targetY, 0, 0, ([HudNative4]::SWP_NOSIZE -bor [HudNative4]::SWP_NOACTIVATE))
+                }
+                [void][HudNative4]::SetWindowPos($selfHwnd, $insertAfter, $targetX, $targetY, 0, 0, ([HudNative4]::SWP_NOSIZE -bor [HudNative4]::SWP_NOACTIVATE))
             }
-            [void][HudNative4]::SetWindowPos($selfHwnd, $insertAfter, $targetX, $targetY, 0, 0, ([HudNative4]::SWP_NOSIZE -bor [HudNative4]::SWP_NOACTIVATE))
 
-            # 使用 Win32 GetCursorPos 精准判断悬停展开/收起（比非激活窗 MouseEnter 更可靠）
+            # 使用 Win32 GetCursorPos 精准判断悬停展开/收起（右键菜单打开时不展开遮挡菜单）
             $pt = New-Object HudNative4+POINT
-            if ([HudNative4]::GetCursorPos([ref]$pt)) {
+            if (-not $script:IsContextMenuOpen -and [HudNative4]::GetCursorPos([ref]$pt)) {
                 $curSelfRect = New-Object HudNative4+RECT
                 if ([HudNative4]::GetWindowRect($selfHwnd, [ref]$curSelfRect)) {
                     $pad = 6
@@ -856,6 +919,7 @@ $timer.Add_Tick({
                                ($pt.Y -ge ($curSelfRect.Top - $pad)) -and ($pt.Y -le ($curSelfRect.Bottom + $pad))
                     if ($isHover -or $env:CODEX_HUD_FORCE_EXPAND -eq '1') {
                         if ($detailCard.Visibility -ne [System.Windows.Visibility]::Visible) {
+                            Update-RulesToggleUi (Get-ModelRulesEnabled)
                             $detailCard.Visibility = [System.Windows.Visibility]::Visible
                         }
                     } else {

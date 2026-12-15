@@ -20,7 +20,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 const SERVER_INFO = {
   name: 'codex-auto-router',
-  version: '0.9.0',
+  version: '0.9.1',
 };
 
 /**
